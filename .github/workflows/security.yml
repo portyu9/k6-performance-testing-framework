@@ -434,7 +434,7 @@ jobs:
                   'An exact-current-main security scan failed. Do not bypass the security gate.',
                   `Affected main: \`${context.sha}\``,
                   `Failed run: ${runUrl}`,
-                  'Investigate k6's signed container-image scan, repository Trivy, ShellCheck and CodeQL evidence, then merge a qualified fix.',
+                  'Investigate the signed k6 container-image scan, repository Trivy, ShellCheck and CodeQL evidence, then merge a qualified fix.',
                   'This is an incident marker, not a claim that remediation has been completed.',
                 ].join('\n\n'),
               });
