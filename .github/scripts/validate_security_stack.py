@@ -40,6 +40,69 @@ def tracked_files() -> list[Path]:
     ]
 
 
+def incident_script_source(workflow: str) -> str:
+    """Extract GitHub Script from the exact security-incident job (no YAML dependency)."""
+    heading = re.search(r"(?m)^  security-incident:[ \t]*$", workflow)
+    if heading is None:
+        raise ValueError("security-incident job is absent")
+    block = workflow[heading.end():]
+    script_start = re.search(r"(?m)^          script: \|[ \t]*$", block)
+    if script_start is None:
+        raise ValueError("security-incident inline JavaScript is absent")
+    lines: list[str] = []
+    for line in block[script_start.end():].splitlines():
+        if not line.strip():
+            lines.append("")
+        elif line.startswith("            "):
+            lines.append(line[12:])
+        else:
+            break
+    if not any(line.strip() for line in lines):
+        raise ValueError("security-incident inline JavaScript is empty")
+    return "\n".join(lines) + "\n"
+
+
+def incident_js_syntax_error(script: str) -> str | None:
+    """Use the actual Node parser, wrapped as github-script's async body."""
+    wrapped = "async function validateGithubScript() {\n" + script + "\n}\n"
+    result = subprocess.run(
+        ["node", "--check"], input=wrapped, text=True, capture_output=True, check=False
+    )
+    return (result.stderr.strip() or "node --check rejected embedded JavaScript") if result.returncode else None
+
+
+def validate_incident_script(workflow: str) -> list[str]:
+    errors: list[str] = []
+    try:
+        script = incident_script_source(workflow)
+    except ValueError as error:
+        return [str(error)]
+    broken = incident_js_syntax_error(script)
+    if broken:
+        errors.append("security-incident embedded JavaScript does not parse: " + broken)
+    for requirement in [
+        "main.data.object.sha !== context.sha",
+        "process.env.GATE_RESULT !== 'success'",
+        "<!-- security-scan-incident:v1 -->",
+        "matching.length > 1",
+        "github.rest.issues.create(",
+        "github.rest.issues.createComment(",
+        "github.rest.issues.update(",
+    ]:
+        if requirement not in script:
+            errors.append("security-incident lost exact-main incident contract: " + requirement)
+
+    # Adversarial regression: a quoted apostrophe must make the same parser
+    # reject the workflow; never silently skip validating a script.
+    good = "'An exact-current-main security scan failed. Do not bypass the security gate.'"
+    corrupted = "'An exact-current-main security scan failed. Don't bypass the security gate.'"
+    if good not in script:
+        errors.append("security-incident adversarial quote regression fixture is missing")
+    elif incident_js_syntax_error(script.replace(good, corrupted)) is None:
+        errors.append("security-incident quote injection was not rejected by Node")
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     files = tracked_files()
@@ -114,6 +177,8 @@ def main() -> int:
     sarif_gate = (ROOT / ".github" / "scripts" / "validate_codeql_sarif.py").read_text(encoding="utf-8")
     if "CodeQL zero-alert gate rejected" not in sarif_gate:
         errors.append("CodeQL SARIF gate must reject every code-scanning result")
+
+    errors.extend(validate_incident_script(workflow_text))
 
     if errors:
         print("Security stack coverage contract failed:")
