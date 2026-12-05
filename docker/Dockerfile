@@ -49,10 +49,16 @@ FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0
 ARG K6_VERSION
 ARG K6_COMMIT
 
-# Keep the final OS package graph governed without consulting or mutating a
-# package repository. The patch-versioned runtime base is digest-pinned and
-# this stage deliberately installs no additional OS packages. k6 is built with
-# CGO disabled; the CA trust bundle is copied from the pinned builder below.
+# The base is still digest pinned. Trivy evidence requires five narrowly scoped
+# signed Alpine package security floors. No floating apk upgrade operation;
+# every package target is independently constrained and provenance-verified.
+RUN set -eux; \
+    apk add --no-cache --upgrade \
+        'busybox>=1.37.0-r32' \
+        'busybox-binsh>=1.37.0-r32' \
+        'ssl_client>=1.37.0-r32' \
+        'libcrypto3>=3.5.10-r0' \
+        'libssl3>=3.5.10-r0'
 
 # The trust store is copied from the digest-pinned builder stage rather than
 # installing a separate floating ca-certificates package in the runtime stage.
