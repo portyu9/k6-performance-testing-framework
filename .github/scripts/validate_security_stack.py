@@ -42,11 +42,11 @@ def tracked_files() -> list[Path]:
 
 def incident_script_source(workflow: str) -> str:
     """Extract GitHub Script from the exact security-incident job (no YAML dependency)."""
-    heading = re.search(r"(?m)^  security-incident:\s*$", workflow)
+    heading = re.search(r"(?m)^  security-incident:[ \t]*$", workflow)
     if heading is None:
         raise ValueError("security-incident job is absent")
     block = workflow[heading.end():]
-    script_start = re.search(r"(?m)^          script: \|\s*$", block)
+    script_start = re.search(r"(?m)^          script: \|[ \t]*$", block)
     if script_start is None:
         raise ValueError("security-incident inline JavaScript is absent")
     lines: list[str] = []
