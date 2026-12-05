@@ -4,8 +4,7 @@ updates:
     directory: "/docker"
     rebase-strategy: auto
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
       time: "09:00"
       timezone: "America/New_York"
     open-pull-requests-limit: 10
@@ -26,8 +25,7 @@ updates:
     directory: "/docker/security-overrides"
     rebase-strategy: auto
     schedule:
-      interval: weekly
-      day: monday
+      interval: daily
       time: "09:00"
       timezone: "America/New_York"
     open-pull-requests-limit: 5
