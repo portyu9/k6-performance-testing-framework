@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "23 6 * * 1"
+    - cron: "23 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -389,3 +389,68 @@ jobs:
           fi
 
           echo "Full-stack security gate passed: supply-chain policy, CodeQL JS/Python/Actions/Go, ShellCheck, repository config/secrets, built-image vulnerabilities, and applicable Dependency Review."
+
+  security-incident:
+    name: security-incident
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'push')
+    needs: [security-gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Reconcile failed exact-main security scans into an actionable incident
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          GATE_RESULT: ${{ needs.security-gate.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const main = await github.rest.git.getRef({ owner, repo, ref: 'heads/main' });
+            if (main.data.object.sha !== context.sha) {
+              core.warning('Security scan did not run against current main; incident remains unchanged.');
+              return;
+            }
+            const marker = '<!-- security-scan-incident:v1 -->';
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const matching = issues.filter((item) =>
+              !item.pull_request && String(item.body || '').includes(marker)
+            );
+            if (matching.length > 1) {
+              throw new Error('Duplicate active security incidents require reconciliation.');
+            }
+            const existing = matching[0];
+            const failure = process.env.GATE_RESULT !== 'success';
+            const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
+            if (failure && !existing) {
+              await github.rest.issues.create({
+                owner, repo,
+                title: 'Security gate failed on current main — remediation required',
+                body: [
+                  marker,
+                  'An exact-current-main security scan failed. Do not bypass the security gate.',
+                  `Affected main: \`${context.sha}\``,
+                  `Failed run: ${runUrl}`,
+                  'Investigate k6's signed container-image scan, repository Trivy, ShellCheck and CodeQL evidence, then merge a qualified fix.',
+                  'This is an incident marker, not a claim that remediation has been completed.',
+                ].join('\n\n'),
+              });
+              core.warning('Created security incident for failed exact-main gate.');
+            } else if (failure) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: existing.number,
+                body: `Security gate remains failed on exact main \`${context.sha}\`: ${runUrl}`,
+              });
+            } else if (existing) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: existing.number,
+                body: `Resolved by successful security gate on exact main \`${context.sha}\`: ${runUrl}`,
+              });
+              await github.rest.issues.update({
+                owner, repo, issue_number: existing.number, state: 'closed',
+                state_reason: 'completed',
+              });
+            }
