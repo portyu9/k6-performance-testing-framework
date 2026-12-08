@@ -3,7 +3,7 @@ module github.com/portyu9/k6-performance-testing-framework/docker/security-overr
 go 1.26.0
 
 require (
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	google.golang.org/grpc v1.85.0
 )
