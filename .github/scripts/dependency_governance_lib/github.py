@@ -26,7 +26,7 @@ class GitHubApi:
         self.root = f"https://api.github.com/repos/{repository}"
         self.max_pagination_pages = max_pagination_pages
 
-    def request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
+    def request(self, method: str, path: str, payload: dict[str, Any] | None = None, *, api_version: str = "2022-11-28") -> Any:
         url = path if path.startswith("https://") else f"{self.root}{path}"
         data = None if payload is None else json.dumps(payload).encode()
         request = urllib.request.Request(
@@ -36,7 +36,7 @@ class GitHubApi:
             headers={
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {self.token}",
-                "X-GitHub-Api-Version": "2022-11-28",
+                "X-GitHub-Api-Version": api_version,
                 "User-Agent": "dependency-governance",
                 **({"Content-Type": "application/json"} if payload is not None else {}),
             },

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import PurePosixPath
+from typing import Any, Callable
 
 from .github import GitHubApi, parse_dependabot_metadata
 from .models import Assessment, GovernanceError
@@ -166,6 +168,156 @@ def upsert_status_comment(api: GitHubApi, number: int, body: str, config: dict[s
 OWNER_METADATA_REFRESH_MARKER = "<!-- dependency-owner-metadata-refresh:v1:"
 
 
+def request_native_go_update(
+    api: GitHubApi,
+    owner_api: GitHubApi,
+    number: int,
+    assessment: Assessment,
+    config: dict[str, Any],
+    current_subject: Callable[[], None],
+    now: datetime,
+) -> str:
+    """Use GitHub's documented native update job API; no unsigned source synthesis."""
+    manifests = [
+        name for name in config["ecosystems"]["gomod-security-override"]["files"]
+        if isinstance(name, str) and PurePosixPath(name).name == "go.mod"
+    ]
+    if len(manifests) != 1:
+        raise GovernanceError("native update requires one accepted Go manifest")
+    manifest = manifests[0]
+    if (manifest.startswith("/") or "\\" in manifest
+            or any(part in {"", ".", ".."} for part in manifest.split("/"))):
+        raise GovernanceError("native update manifest path is not canonical")
+    parent = str(PurePosixPath(manifest).parent)
+    directory = "/" if parent == "." else "/" + parent
+    payload = {"package_ecosystem": "gomod", "directory": directory, "target_branch": config["baseBranch"]}
+    marker = f"<!-- dependency-owner-native-update:v1:{assessment.head_sha} -->"
+    verify_owner_identity(owner_api, config)
+    current_subject()
+    comments = owner_api.paginate(f"/issues/{number}/comments")
+
+    def authentic(item: dict[str, Any]) -> bool:
+        user = item.get("user") or {}
+        return (
+            user.get("login") == config["ownerApprovalLogin"]
+            and user.get("id") == config["ownerApprovalUserId"]
+            and item.get("performed_via_github_app") is None
+        )
+
+    matches = [
+        item for item in comments
+        if authentic(item) and marker in str(item.get("body") or "").splitlines()
+    ]
+    if len(matches) > 1:
+        raise GovernanceError("duplicate authenticated native update job receipts")
+
+    def body(record: dict[str, Any]) -> str:
+        return (
+            marker + "\n" + json.dumps(record, sort_keys=True) + "\n"
+            "GitHub-native version update transport only. The returned job is not merge authority; "
+            "a replacement source still requires canonical signature, consistent signed metadata, "
+            "exact-head CI/security and independent owner approval."
+        )
+
+    fresh = not matches
+    if fresh:
+        record = {
+            "schemaVersion": 1, "head": assessment.head_sha,
+            "acceptedMain": assessment.base_sha, "request": payload,
+            "state": "intent", "jobId": None,
+        }
+        current_subject()
+        receipt = owner_api.post(f"/issues/{number}/comments", {"body": body(record)})
+    else:
+        receipt = matches[0]
+        text = str(receipt.get("body") or "")
+        match = re.fullmatch(re.escape(marker) + r"\n([^\n]+)\n[^\n]+", text)
+        if match is None:
+            raise GovernanceError("native update job receipt is malformed")
+        try:
+            record = json.loads(match.group(1))
+        except (TypeError, ValueError) as exc:
+            raise GovernanceError("native update job receipt is invalid JSON") from exc
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"schemaVersion", "head", "acceptedMain", "request", "state", "jobId"}
+            or record.get("schemaVersion") != 1
+            or record.get("head") != assessment.head_sha or record.get("request") != payload
+            or not re.fullmatch(r"[0-9a-f]{40}", str(record.get("acceptedMain") or ""))
+            or record.get("state") not in {"intent", "submitted"}
+        ):
+            raise GovernanceError("native update job receipt subject is invalid")
+    if type(receipt.get("id")) is not int or receipt["id"] < 1:
+        raise GovernanceError("native update job receipt has no canonical comment ID")
+
+    def receipt_time() -> datetime:
+        raw = receipt.get("created_at")
+        try:
+            stamp = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
+        except ValueError:
+            stamp = None
+        if stamp is None or stamp.tzinfo is None or stamp.astimezone(UTC) > now:
+            raise GovernanceError("native update job receipt timestamp is invalid")
+        return stamp.astimezone(UTC)
+
+    def validate_job(job: Any) -> dict[str, Any]:
+        if (
+            not isinstance(job, dict)
+            or type(job.get("job_id")) is not int or job["job_id"] < 1
+            or type(job.get("update_config_id")) is not int or job["update_config_id"] < 1
+            or job.get("package_ecosystem") != payload["package_ecosystem"]
+            or job.get("directories") != [directory]
+            or job.get("target_branch") != config["baseBranch"]
+            or job.get("multi_ecosystem_group") is not None
+            or job.get("status") not in {"queued", "running", "in_progress", "completed", "failed", "cancelled"}
+            or not isinstance(job.get("errors"), list)
+            or not isinstance(job.get("pull_requests"), list)
+        ):
+            raise GovernanceError("GitHub native update job identity/subject is invalid")
+        return job
+
+    if record["state"] == "intent":
+        if record["jobId"] is not None:
+            raise GovernanceError("native update intent unexpectedly contains a job identity")
+        # GitHub coalesces unfinished jobs and jobs started in the last minute.
+        # A recovered ambiguous POST is eligible only in the first 30 seconds
+        # of durable intent, leaving network headroom; no later blind replay.
+        if not fresh and now - receipt_time() >= timedelta(seconds=30):
+            raise GovernanceError("native update publication is uncertain outside the API coalescing window")
+        current_subject()
+        job = validate_job(owner_api.request(
+            "POST", "/dependabot/updates", payload, api_version="2026-03-10"
+        ))
+        record = {**record, "state": "submitted", "jobId": job["job_id"]}
+        owner_api.patch(f"/issues/comments/{receipt['id']}", {"body": body(record)})
+    else:
+        job_id = record["jobId"]
+        if type(job_id) is not int or job_id < 1:
+            raise GovernanceError("native update receipt job identity is invalid")
+        job = validate_job(owner_api.request(
+            "GET", f"/dependabot/updates/{job_id}", api_version="2026-03-10"
+        ))
+        if job["job_id"] != job_id:
+            raise GovernanceError("native update monitor returned another job identity")
+
+    print(json.dumps({
+        "nativeDependabotUpdate": {
+            "pr": number, "sourceHead": assessment.head_sha, "request": payload,
+            "jobId": job["job_id"], "status": job["status"],
+            "pullRequests": job["pull_requests"], "errors": job["errors"],
+        }
+    }, sort_keys=True))
+    if job["errors"] or job["status"] in {"failed", "cancelled"}:
+        raise GovernanceError("GitHub native update job failed; no merge or write replay is authorized")
+    if job["status"] == "completed":
+        live = api.get(f"/pulls/{number}")
+        if live.get("state") == "open" and (live.get("head") or {}).get("sha") == assessment.head_sha:
+            raise GovernanceError("native update completed without replacing the contradictory signed source")
+    elif not fresh and now - receipt_time() >= timedelta(minutes=config["nativeRefreshEscalationMinutes"]):
+        raise GovernanceError("native update job exceeded its bounded observation lease")
+    return "version-update"
+
+
 def request_go_metadata_recreation(
     api: GitHubApi,
     owner_api: GitHubApi | None,
@@ -321,27 +473,11 @@ def request_go_metadata_recreation(
         if retries:
             raise GovernanceError("metadata delivery retry was published before the original lease expired")
         return "recreate"
-    if not retries:
-        retries = [publish_receipt(
-            retry_marker,
-            "One finite native recreation delivery retry after the authenticated original lease expired "
-            "without a replacement signed head. Acknowledgement reactions are not recovery."
-        )]
-    retry_receipt = retries[0]
-    if type(retry_receipt.get("id")) is not int or retry_receipt["id"] <= first_command["id"]:
-        raise GovernanceError("metadata delivery retry is not ordered after the original command")
-    retry_command = executable(retry_receipt, retry_marker)
-    if retry_command is None:
-        return "recreate"
-    retry_issued = issued_at(retry_command)
-    if retry_issued < first_issued + lease:
-        raise GovernanceError("metadata delivery retry executed before the original lease expired")
-    if now - retry_issued >= lease:
-        raise GovernanceError(
-            f"native metadata recreation exhausted for PR #{number} at unchanged head {head}; "
-            "original and one delivery retry produced no consistent source; refusing false success"
-        )
-    return "recreate"
+    # Prefer the observable native API after a dropped original command.
+    # Historical retry receipts stay intact; do not send more comment commands.
+    return request_native_go_update(
+        api, owner_api, number, assessment, config, current_subject, now
+    )
 
 
 def request_dependabot_refresh(

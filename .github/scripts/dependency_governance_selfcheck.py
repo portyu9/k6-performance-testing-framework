@@ -23,6 +23,7 @@ from dependency_governance_lib.reconcile import (
     has_exact_owner_approval,
     request_dependabot_refresh,
     request_go_metadata_recreation,
+    request_native_go_update,
     reconcile_one,
 )
 
@@ -908,47 +909,85 @@ def metadata_recreation_fixture(*, stale: bool = False) -> tuple[Any, Assessment
     return api, assessment
 
 
+class NativeUpdateOwner(OwnerApi):
+    def __init__(self) -> None:
+        super().__init__()
+        self.now = NOW
+        self.requests: list[tuple[str, str, Any, str]] = []
+        self.job: dict[str, Any] = {
+            "job_id": 901, "update_config_id": 41, "status": "queued",
+            "package_ecosystem": "gomod", "directories": ["/docker/security-overrides"],
+            "target_branch": "main", "multi_ecosystem_group": None,
+            "pull_requests": [], "errors": [],
+        }
+        self.ambiguous_once = False
+
+    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        item = super().post(path, payload)
+        item["created_at"] = self.now.isoformat()
+        return item
+
+    def patch(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        expected = "/issues/comments/"
+        assert path.startswith(expected)
+        number = int(path[len(expected):])
+        item = next(item for item in self.comments if item["id"] == number)
+        item["body"] = payload["body"]
+        return item
+
+    def request(self, method: str, path: str, payload: Any = None, *, api_version: str) -> dict[str, Any]:
+        self.requests.append((method, path, payload, api_version))
+        assert api_version == "2026-03-10"
+        if method == "POST":
+            assert path == "/dependabot/updates"
+            assert payload == {
+                "package_ecosystem": "gomod", "directory": "/docker/security-overrides",
+                "target_branch": "main",
+            }
+            if self.ambiguous_once:
+                self.ambiguous_once = False
+                raise GovernanceError("ambiguous native update response")
+        else:
+            assert method == "GET" and path == "/dependabot/updates/901"
+        return deepcopy(self.job)
+
+
 def check_go_metadata_recreation_lifecycle() -> None:
     lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
     for stale in (False, True):
         api, assessment = metadata_recreation_fixture(stale=stale)
-        owner = OwnerApi()
+        owner = NativeUpdateOwner()
         assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) == "recreate"
-        assert len(owner.comments) == 2
-        assert owner.comments[0]["body"].startswith("<!-- dependency-owner-metadata-refresh:v1:" + HEAD)
-        assert "@dependabot" not in owner.comments[0]["body"]
+        assert len(owner.comments) == 2 and not owner.requests
         assert owner.comments[1]["body"] == "@dependabot recreate"
-        owner.comments[1]["created_at"] = NOW.isoformat()
         owner.comments[1]["reactions"] = {"+1": 1}
         assert request_go_metadata_recreation(
             api, owner, 17, assessment, CONFIG, observed_at=NOW + lease - timedelta(seconds=1)
         ) == "recreate"
-        assert len(owner.comments) == 2 and not owner.reviews
+        assert len(owner.comments) == 2 and not owner.requests
         advanced = "5" * 40
         api.files[("docker/security-overrides/go.mod", advanced)] = go_model()
         api.main = advanced
         changed_base = replace(assessment, base_sha=advanced)
+        owner.now = NOW + lease
         assert request_go_metadata_recreation(
-            api, owner, 17, changed_base, CONFIG, observed_at=NOW + timedelta(seconds=1)
-        ) == "recreate"
-        assert len(owner.comments) == 2, "main advance must not reset native metadata lease"
-        request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + lease)
-        assert len(owner.comments) == 4
-        assert owner.comments[2]["body"].startswith("<!-- dependency-owner-metadata-retry:v1:" + HEAD)
-        assert "@dependabot" not in owner.comments[2]["body"]
-        assert owner.comments[3]["body"] == "@dependabot recreate"
-        owner.comments[3]["created_at"] = (NOW + lease).isoformat()
-        request_go_metadata_recreation(
-            api, owner, 17, changed_base, CONFIG, observed_at=NOW + 2 * lease - timedelta(seconds=1)
-        )
-        assert len(owner.comments) == 4
+            api, owner, 17, changed_base, CONFIG, observed_at=owner.now
+        ) == "version-update"
+        assert len(owner.comments) == 3 and len(owner.requests) == 1
+        assert '"jobId": 901' in owner.comments[-1]["body"]
+        assert owner.requests[0][0] == "POST"
+        assert request_go_metadata_recreation(
+            api, owner, 17, changed_base, CONFIG, observed_at=owner.now + timedelta(seconds=1)
+        ) == "version-update"
+        assert [request[0] for request in owner.requests] == ["POST", "GET"]
+        assert len(owner.comments) == 3 and not owner.reviews
         try:
             request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + 2 * lease)
         except GovernanceError as exc:
-            assert "metadata recreation exhausted" in str(exc)
+            assert "observation lease" in str(exc)
         else:
-            raise AssertionError("unchanged contradictory source was reported successful after retry expiry")
-        assert len(owner.comments) == 4 and not owner.reviews
+            raise AssertionError("queued native update was considered progressing forever")
+        assert len(owner.comments) == 3
 
 
 def check_go_metadata_recreation_refuses_untrusted_or_mixed_changes() -> None:
@@ -1107,59 +1146,121 @@ def check_go_metadata_recreation_failures_are_visible_and_not_merge_authority() 
 
 
 
-def check_metadata_delivery_retry_interruptions_and_invalid_history() -> None:
+def check_native_update_publication_receipt_recovery_and_bounds() -> None:
     lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
-
-    class InterruptedRetry(OwnerApi):
-        fail_once = True
-        def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-            if len(self.comments) == 3 and payload.get("body") == "@dependabot recreate" and self.fail_once:
-                self.fail_once = False
-                raise GovernanceError("interrupted metadata retry command")
-            return super().post(path, payload)
-
-    api, assessment = metadata_recreation_fixture()
-    owner = InterruptedRetry()
-    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
-    owner.comments[1]["created_at"] = NOW.isoformat()
-    try:
-        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
-    except GovernanceError as exc:
-        assert "interrupted metadata retry" in str(exc)
-    else:
-        raise AssertionError("retry interruption did not surface")
-    assert len(owner.comments) == 3
-    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
-    assert len(owner.comments) == 4
-    owner.comments[-1]["created_at"] = (NOW + lease).isoformat()
-    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
-    assert len(owner.comments) == 4
-
-    for mutation in ("ungrounded", "premature", "duplicate-receipt", "duplicate-command", "invalid-clock"):
+    for elapsed, accepted in ((timedelta(seconds=29), True), (timedelta(seconds=30), False)):
         api, assessment = metadata_recreation_fixture()
-        owner = OwnerApi()
+        owner = NativeUpdateOwner()
         request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
-        owner.comments[1]["created_at"] = NOW.isoformat()
-        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
-        owner.comments[3]["created_at"] = (NOW + lease).isoformat()
-        if mutation == "ungrounded":
-            owner.comments = owner.comments[2:]
-        elif mutation == "premature":
-            owner.comments[3]["created_at"] = (NOW + lease - timedelta(seconds=1)).isoformat()
-        elif mutation == "duplicate-receipt":
-            owner.comments.append(dict(owner.comments[2], id=5))
-        elif mutation == "duplicate-command":
-            owner.comments.append(dict(owner.comments[3], id=5))
-        else:
-            owner.comments[3]["created_at"] = "invalid"
-        count = len(owner.comments)
+        owner.now = NOW + lease
+        owner.ambiguous_once = True
         try:
-            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now)
+        except GovernanceError as exc:
+            assert "ambiguous native" in str(exc)
+        else:
+            raise AssertionError("ambiguous POST did not surface")
+        assert len(owner.comments) == 3 and len(owner.requests) == 1
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now + elapsed)
+        except GovernanceError as exc:
+            assert not accepted and "uncertain outside" in str(exc)
+        else:
+            assert accepted
+        assert len(owner.requests) == (2 if accepted else 1)
+        assert len(owner.comments) == 3 and not owner.reviews
+
+
+def check_native_update_subject_status_and_receipts_are_fail_closed() -> None:
+    lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+    for mutation in (
+        {"job_id": True}, {"update_config_id": 0}, {"package_ecosystem": "npm"},
+        {"directories": ["/other"]}, {"directories": ["/docker/security-overrides", "/other"]},
+        {"target_branch": "feature"}, {"multi_ecosystem_group": "unknown"},
+        {"status": "unknown"}, {"errors": None}, {"pull_requests": None},
+    ):
+        api, assessment = metadata_recreation_fixture()
+        owner = NativeUpdateOwner()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        owner.now = NOW + lease
+        owner.job.update(mutation)
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now)
+        except GovernanceError as exc:
+            assert "identity/subject" in str(exc)
+        else:
+            raise AssertionError("invalid native update response accepted: " + str(mutation))
+        assert len(owner.requests) == 1 and not owner.reviews
+    for mutation, message in (
+        ({"status": "failed"}, "job failed"),
+        ({"errors": [{"code": "dependency_file_not_found"}]}, "job failed"),
+        ({"status": "completed"}, "without replacing"),
+    ):
+        api, assessment = metadata_recreation_fixture()
+        owner = NativeUpdateOwner()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        owner.now = NOW + lease
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now)
+        owner.job.update(mutation)
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now + timedelta(seconds=1))
+        except GovernanceError as exc:
+            assert message in str(exc)
+        else:
+            raise AssertionError("native job did not progress but recovery claimed success")
+        assert [request[0] for request in owner.requests] == ["POST", "GET"]
+
+    for mutation in ("duplicate", "wrong-head", "wrong-request", "invalid-id", "unknown-state", "mixed-intent"):
+        api, assessment = metadata_recreation_fixture()
+        owner = NativeUpdateOwner()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        owner.now = NOW + lease
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now)
+        if mutation == "duplicate":
+            owner.comments.append(dict(owner.comments[-1], id=4))
+        else:
+            lines = owner.comments[-1]["body"].splitlines()
+            record = json.loads(lines[1])
+            if mutation == "wrong-head":
+                record["head"] = NEW
+            elif mutation == "wrong-request":
+                record["request"]["directory"] = "/other"
+            elif mutation == "invalid-id":
+                record["jobId"] = "../other"
+            elif mutation == "unknown-state":
+                record["state"] = "complete"
+            else:
+                record["state"] = "intent"
+            owner.comments[-1]["body"] = lines[0] + "\n" + json.dumps(record, sort_keys=True) + "\nNative receipt."
+        count = len(owner.requests)
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=owner.now + timedelta(seconds=1))
         except GovernanceError:
             pass
         else:
-            raise AssertionError("unsafe metadata delivery retry history accepted: " + mutation)
-        assert len(owner.comments) == count and not owner.reviews
+            raise AssertionError("tampered native job receipt accepted: " + mutation)
+        assert len(owner.requests) == count and not owner.reviews
+
+
+def check_native_api_version_is_explicit_and_legacy_requests_unchanged() -> None:
+    versions: list[str] = []
+    class Response:
+        def __enter__(self) -> Any:
+            return self
+        def __exit__(self, *args: Any) -> None:
+            pass
+        def read(self) -> bytes:
+            return b'{}'
+    def opening(request: Any, timeout: int) -> Response:
+        assert timeout == 30
+        versions.append(dict((key.lower(), value) for key, value in request.header_items())["x-github-api-version"])
+        return Response()
+    with patch("urllib.request.urlopen", side_effect=opening):
+        client = GitHubApi("fixture-token", REPO, 2)
+        client.get("/pulls/17")
+        client.request("POST", "/dependabot/updates", {"package_ecosystem": "gomod"},
+                       api_version="2026-03-10")
+    assert versions == ["2022-11-28", "2026-03-10"]
 
 
 CHECKS=[
@@ -1169,7 +1270,9 @@ CHECKS=[
     check_targets,check_safe_github_get_retries,check_authenticated_workflow_run_filter,check_workflow_boundary,
     check_scheduled_owner_credential_readiness,
     check_go_metadata_recreation_lifecycle,
-    check_metadata_delivery_retry_interruptions_and_invalid_history,
+    check_native_update_publication_receipt_recovery_and_bounds,
+    check_native_update_subject_status_and_receipts_are_fail_closed,
+    check_native_api_version_is_explicit_and_legacy_requests_unchanged,
     check_go_metadata_recreation_refuses_untrusted_or_mixed_changes,
     check_go_metadata_recreation_refuses_identity_and_races,
     check_go_metadata_recreation_resumes_interrupted_command,
