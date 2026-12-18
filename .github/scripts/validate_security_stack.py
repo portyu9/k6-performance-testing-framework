@@ -179,6 +179,15 @@ def main() -> int:
         errors.append("CodeQL SARIF gate must reject every code-scanning result")
 
     errors.extend(validate_incident_script(workflow_text))
+    incident_tests = subprocess.run(
+        ["node", "--test", str(ROOT / ".github" / "scripts" / "security_incident_selfcheck.mjs")],
+        cwd=ROOT, text=True, capture_output=True, check=False,
+    )
+    if incident_tests.returncode:
+        errors.append("actual security-incident event/lifecycle regressions failed: "
+                      + incident_tests.stdout + incident_tests.stderr)
+    else:
+        print("Security incident event/lifecycle regressions: 8 passed against actual workflow")
 
     if errors:
         print("Security stack coverage contract failed:")

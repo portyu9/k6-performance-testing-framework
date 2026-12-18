@@ -392,7 +392,7 @@ jobs:
 
   security-incident:
     name: security-incident
-    if: always() && (github.event_name == 'schedule' || github.event_name == 'push')
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [security-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
