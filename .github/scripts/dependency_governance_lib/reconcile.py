@@ -243,62 +243,103 @@ def request_go_metadata_recreation(
     current_subject()
     comments = owner_api.paginate(f"/issues/{number}/comments")
     marker = f"{OWNER_METADATA_REFRESH_MARKER}{head} -->"
-    matches = [
-        item for item in comments
-        if owner_signed(item) and marker in str(item.get("body") or "").splitlines()
-    ]
-    if len(matches) > 1:
-        raise GovernanceError("duplicate authenticated exact-head metadata recreation receipts")
-    if not matches:
+    retry_marker = f"<!-- dependency-owner-metadata-retry:v1:{head} -->"
+    lease = timedelta(minutes=config["nativeRefreshEscalationMinutes"])
+
+    def receipts(expected: str) -> list[dict[str, Any]]:
+        matches = [
+            item for item in comments
+            if owner_signed(item) and expected in str(item.get("body") or "").splitlines()
+        ]
+        if len(matches) > 1:
+            raise GovernanceError("duplicate authenticated exact-head metadata recreation receipts")
+        return matches
+
+    original, retries = receipts(marker), receipts(retry_marker)
+    if retries and not original:
+        raise GovernanceError("metadata delivery retry has no original authenticated receipt")
+
+    def publish_receipt(expected: str, purpose: str) -> dict[str, Any]:
         current_subject()
-        receipt = owner_api.post(f"/issues/{number}/comments", {"body": (
-            marker + "\n"
-            "Native recreation requested for an isolated signed Go dependency-version contradiction. "
+        return owner_api.post(f"/issues/{number}/comments", {"body": (
+            expected + "\n" + purpose + " "
             f"Exact source: {head}; observed accepted main: {assessment.base_sha}. "
             "Only a new canonical signed source with consistent metadata and all exact-head "
             "CI/security/owner-approval gates may merge. No ref mutation, metadata exception or "
-            "new approval is authorized. One command per unchanged head; bounded lease applies."
+            "new approval is authorized. At most one leased delivery retry per unchanged head."
         )})
-        matches = [receipt]
-    receipt = matches[0]
-    receipt_id = receipt.get("id")
-    receipt_body = str(receipt.get("body") or "")
-    if (type(receipt_id) is not int or receipt_id < 1
-            or receipt_body.splitlines().count(marker) != 1
-            or receipt_body.count("<!-- dependency-owner-") != 1):
-        raise GovernanceError("invalid or ambiguous metadata recreation receipt")
-    next_receipts = [
-        item["id"] for item in comments
-        if owner_signed(item) and type(item.get("id")) is int
-        and item["id"] > receipt_id
-        and "<!-- dependency-owner-" in str(item.get("body") or "")
-    ]
-    next_id = min(next_receipts) if next_receipts else None
-    commands = [
-        item for item in comments
-        if owner_signed(item) and item.get("body") == "@dependabot recreate"
-        and type(item.get("id")) is int and item["id"] > receipt_id
-        and (next_id is None or item["id"] < next_id)
-    ]
-    if len(commands) > 1:
-        raise GovernanceError("duplicate executable metadata recreation commands")
-    if not commands:
-        if next_id is not None:
-            raise GovernanceError("metadata receipt has no attributable standalone command")
-        current_subject()
-        owner_api.post(f"/issues/{number}/comments", {"body": "@dependabot recreate"})
+
+    def executable(receipt: dict[str, Any], expected: str) -> dict[str, Any] | None:
+        receipt_id = receipt.get("id")
+        body = str(receipt.get("body") or "")
+        if (type(receipt_id) is not int or receipt_id < 1
+                or body.splitlines().count(expected) != 1
+                or body.count("<!-- dependency-owner-") != 1):
+            raise GovernanceError("invalid or ambiguous metadata recreation receipt")
+        next_receipts = [
+            item["id"] for item in comments
+            if owner_signed(item) and type(item.get("id")) is int
+            and item["id"] > receipt_id
+            and "<!-- dependency-owner-" in str(item.get("body") or "")
+        ]
+        next_id = min(next_receipts) if next_receipts else None
+        commands = [
+            item for item in comments
+            if owner_signed(item) and item.get("body") == "@dependabot recreate"
+            and type(item.get("id")) is int and item["id"] > receipt_id
+            and (next_id is None or item["id"] < next_id)
+        ]
+        if len(commands) > 1:
+            raise GovernanceError("duplicate executable metadata recreation commands")
+        if not commands:
+            if next_id is not None:
+                raise GovernanceError("metadata receipt has no attributable standalone command")
+            current_subject()
+            owner_api.post(f"/issues/{number}/comments", {"body": "@dependabot recreate"})
+            return None
+        return commands[0]
+
+    def issued_at(command: dict[str, Any]) -> datetime:
+        raw = command.get("created_at")
+        try:
+            issued = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
+        except ValueError:
+            issued = None
+        if issued is None or issued.tzinfo is None or issued.astimezone(UTC) > now:
+            raise GovernanceError("metadata recreation execution timestamp is invalid")
+        return issued.astimezone(UTC)
+
+    if not original:
+        original = [publish_receipt(
+            marker, "Native recreation requested for an isolated signed Go dependency-version contradiction."
+        )]
+    first_command = executable(original[0], marker)
+    if first_command is None:
         return "recreate"
-    raw = commands[0].get("created_at")
-    try:
-        issued = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
-    except ValueError:
-        issued = None
-    if issued is None or issued.tzinfo is None or issued.astimezone(UTC) > now:
-        raise GovernanceError("metadata recreation execution timestamp is invalid")
-    if now - issued.astimezone(UTC) >= timedelta(minutes=config["nativeRefreshEscalationMinutes"]):
+    first_issued = issued_at(first_command)
+    if now - first_issued < lease:
+        if retries:
+            raise GovernanceError("metadata delivery retry was published before the original lease expired")
+        return "recreate"
+    if not retries:
+        retries = [publish_receipt(
+            retry_marker,
+            "One finite native recreation delivery retry after the authenticated original lease expired "
+            "without a replacement signed head. Acknowledgement reactions are not recovery."
+        )]
+    retry_receipt = retries[0]
+    if type(retry_receipt.get("id")) is not int or retry_receipt["id"] <= first_command["id"]:
+        raise GovernanceError("metadata delivery retry is not ordered after the original command")
+    retry_command = executable(retry_receipt, retry_marker)
+    if retry_command is None:
+        return "recreate"
+    retry_issued = issued_at(retry_command)
+    if retry_issued < first_issued + lease:
+        raise GovernanceError("metadata delivery retry executed before the original lease expired")
+    if now - retry_issued >= lease:
         raise GovernanceError(
             f"native metadata recreation exhausted for PR #{number} at unchanged head {head}; "
-            "no consistent new signed source appeared; refusing false success"
+            "original and one delivery retry produced no consistent source; refusing false success"
         )
     return "recreate"
 
