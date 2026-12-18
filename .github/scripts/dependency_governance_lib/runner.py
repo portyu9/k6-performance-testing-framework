@@ -34,10 +34,17 @@ def target_pull_requests(
         return [parse_positive_integer(inputs.get("pr-number"), "workflow_dispatch pr-number")]
     if event_name == "workflow_run":
         run = event.get("workflow_run") or {}
-        if run.get("event") != "pull_request":
+        if not (
+            run.get("event") == "pull_request"
+            or (
+                run.get("event") in {"push", "schedule", "workflow_dispatch"}
+                and run.get("head_branch") == config["baseBranch"]
+            )
+        ):
             return []
-        # The protected workflow has already verified the live successful
-        # same-repository Dependabot run on exact accepted main. Treat it only
+        # The protected workflow has already authenticated the canonical
+        # same-repository required check, including exact-main completions.
+        # Failure is a wake hint for recovery, never merge authority. Treat it only
         # as a trusted wake: its embedded PR array is neither an authorization
         # list nor complete inventory. Reconcile every open signed bot PR,
         # each with its own independent provenance/CI/security gates.

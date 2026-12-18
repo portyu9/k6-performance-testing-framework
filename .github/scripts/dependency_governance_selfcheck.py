@@ -711,6 +711,11 @@ def check_targets() -> None:
     assert gov.target_pull_requests(api,'workflow_run',empty,CONFIG) == [1,3]
     unrelated={'workflow_run':{'event':'workflow_dispatch','pull_requests':[{'number':1}]}}
     assert gov.target_pull_requests(api,'workflow_run',unrelated,CONFIG) == []
+    for source_event in ('push', 'schedule', 'workflow_dispatch'):
+        main_wake={'workflow_run':{'event':source_event,'head_branch':'main','conclusion':'failure'}}
+        assert gov.target_pull_requests(api,'workflow_run',main_wake,CONFIG) == [1,3]
+        main_wake['workflow_run']['head_branch']='feature/untrusted'
+        assert gov.target_pull_requests(api,'workflow_run',main_wake,CONFIG) == []
     assert gov.target_pull_requests(api,'workflow_dispatch',{'inputs':{'pr-number':'7'}},CONFIG) == [7]
     try: gov.target_pull_requests(api,'workflow_dispatch',{'inputs':{'pr-number':'7x'}},CONFIG)
     except gov.GovernanceError: pass
@@ -720,7 +725,7 @@ def check_targets() -> None:
 def check_authenticated_workflow_run_filter() -> None:
     # Exercise the actual jq policy extracted from the privileged workflow,
     # not a separately approximated Python authorization rule.
-    marker = "jq -e --arg repo \"$GITHUB_REPOSITORY\" '"
+    marker = "jq -e --arg repo \"$GITHUB_REPOSITORY\" --arg main \"$live_main\" '"
     assert WORKFLOW.count(marker) == 1
     fragment = WORKFLOW.split(marker, 1)[1]
     terminator = "\n              ' >/dev/null"
@@ -744,7 +749,7 @@ def check_authenticated_workflow_run_filter() -> None:
         }
         def allowed(run: dict[str, Any]) -> bool:
             result = subprocess.run(
-                ['jq', '-e', '--arg', 'repo', REPO, policy],
+                ['jq', '-e', '--arg', 'repo', REPO, '--arg', 'main', BASE, policy],
                 input=json.dumps(run),
                 text=True,
                 capture_output=True,
@@ -752,6 +757,15 @@ def check_authenticated_workflow_run_filter() -> None:
             )
             return result.returncode == 0
         assert allowed(canonical), f'canonical {name} workflow_run rejected'
+        for conclusion in ('success', 'failure', 'cancelled', 'timed_out', 'action_required'):
+            assert allowed(dict(canonical, conclusion=conclusion))
+        for event in ('push', 'schedule', 'workflow_dispatch'):
+            trusted_main = dict(canonical, event=event, head_branch='main', head_sha=BASE)
+            assert allowed(trusted_main)
+            assert allowed(dict(trusted_main, conclusion='failure'))
+            assert not allowed(dict(trusted_main, head_sha=OLD))
+            assert not allowed(dict(trusted_main, head_branch='feature/untrusted'))
+            assert not allowed(dict(trusted_main, event='pull_request_target'))
         for bad in (
             {'repository': {'full_name': 'attacker/repo'}},
             {'head_repository': {'full_name': 'attacker/repo'}},
@@ -760,7 +774,7 @@ def check_authenticated_workflow_run_filter() -> None:
             {'path': '.github/workflows/fake.yml'},
             {'event': 'push'},
             {'status': 'in_progress'},
-            {'conclusion': 'failure'},
+            {'conclusion': 'unknown'},
             {'conclusion': 'skipped'},
             {'head_branch': 'feature/untrusted'},
             {'head_branch': ''},
@@ -801,7 +815,8 @@ def check_workflow_boundary() -> None:
         )
     assert "if: steps.current_main.outputs.trusted == 'true' && (github.event_name == 'workflow_run'" in WORKFLOW
     assert 'gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"' in WORKFLOW
-    assert 'github.event.workflow_run.conclusion == \'success\'' in WORKFLOW
+    assert 'github.event.workflow_run.status == \'completed\'' in WORKFLOW
+    assert "github.event.workflow_run.head_sha == github.sha" in WORKFLOW
     assert 'github.event.workflow_run.head_repository.full_name == github.repository' in WORKFLOW
     assert WORKFLOW.index('Authenticate exact-current-main privileged wake') < WORKFLOW.index('Checkout trusted default-branch governance code only')
     assert WORKFLOW.index('Checkout trusted default-branch governance code only') < WORKFLOW.index('DEPENDABOT_OWNER_TOKEN:')
@@ -917,13 +932,23 @@ def check_go_metadata_recreation_lifecycle() -> None:
             api, owner, 17, changed_base, CONFIG, observed_at=NOW + timedelta(seconds=1)
         ) == "recreate"
         assert len(owner.comments) == 2, "main advance must not reset native metadata lease"
+        request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + lease)
+        assert len(owner.comments) == 4
+        assert owner.comments[2]["body"].startswith("<!-- dependency-owner-metadata-retry:v1:" + HEAD)
+        assert "@dependabot" not in owner.comments[2]["body"]
+        assert owner.comments[3]["body"] == "@dependabot recreate"
+        owner.comments[3]["created_at"] = (NOW + lease).isoformat()
+        request_go_metadata_recreation(
+            api, owner, 17, changed_base, CONFIG, observed_at=NOW + 2 * lease - timedelta(seconds=1)
+        )
+        assert len(owner.comments) == 4
         try:
-            request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + lease)
+            request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + 2 * lease)
         except GovernanceError as exc:
             assert "metadata recreation exhausted" in str(exc)
         else:
-            raise AssertionError("unchanged contradictory source was reported successful after expiry")
-        assert len(owner.comments) == 2 and not owner.reviews
+            raise AssertionError("unchanged contradictory source was reported successful after retry expiry")
+        assert len(owner.comments) == 4 and not owner.reviews
 
 
 def check_go_metadata_recreation_refuses_untrusted_or_mixed_changes() -> None:
@@ -1081,6 +1106,62 @@ def check_go_metadata_recreation_failures_are_visible_and_not_merge_authority() 
     assert not owner.comments
 
 
+
+def check_metadata_delivery_retry_interruptions_and_invalid_history() -> None:
+    lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+
+    class InterruptedRetry(OwnerApi):
+        fail_once = True
+        def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if len(self.comments) == 3 and payload.get("body") == "@dependabot recreate" and self.fail_once:
+                self.fail_once = False
+                raise GovernanceError("interrupted metadata retry command")
+            return super().post(path, payload)
+
+    api, assessment = metadata_recreation_fixture()
+    owner = InterruptedRetry()
+    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+    owner.comments[1]["created_at"] = NOW.isoformat()
+    try:
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+    except GovernanceError as exc:
+        assert "interrupted metadata retry" in str(exc)
+    else:
+        raise AssertionError("retry interruption did not surface")
+    assert len(owner.comments) == 3
+    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+    assert len(owner.comments) == 4
+    owner.comments[-1]["created_at"] = (NOW + lease).isoformat()
+    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+    assert len(owner.comments) == 4
+
+    for mutation in ("ungrounded", "premature", "duplicate-receipt", "duplicate-command", "invalid-clock"):
+        api, assessment = metadata_recreation_fixture()
+        owner = OwnerApi()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        owner.comments[1]["created_at"] = NOW.isoformat()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+        owner.comments[3]["created_at"] = (NOW + lease).isoformat()
+        if mutation == "ungrounded":
+            owner.comments = owner.comments[2:]
+        elif mutation == "premature":
+            owner.comments[3]["created_at"] = (NOW + lease - timedelta(seconds=1)).isoformat()
+        elif mutation == "duplicate-receipt":
+            owner.comments.append(dict(owner.comments[2], id=5))
+        elif mutation == "duplicate-command":
+            owner.comments.append(dict(owner.comments[3], id=5))
+        else:
+            owner.comments[3]["created_at"] = "invalid"
+        count = len(owner.comments)
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW + lease)
+        except GovernanceError:
+            pass
+        else:
+            raise AssertionError("unsafe metadata delivery retry history accepted: " + mutation)
+        assert len(owner.comments) == count and not owner.reviews
+
+
 CHECKS=[
     check_config,check_parsers,check_metadata,check_classification,check_provenance,
     check_spoofing,check_go_patch,check_grpc_security_patch,check_go_refusal,check_current_go_override_update,
@@ -1088,6 +1169,7 @@ CHECKS=[
     check_targets,check_safe_github_get_retries,check_authenticated_workflow_run_filter,check_workflow_boundary,
     check_scheduled_owner_credential_readiness,
     check_go_metadata_recreation_lifecycle,
+    check_metadata_delivery_retry_interruptions_and_invalid_history,
     check_go_metadata_recreation_refuses_untrusted_or_mixed_changes,
     check_go_metadata_recreation_refuses_identity_and_races,
     check_go_metadata_recreation_resumes_interrupted_command,
