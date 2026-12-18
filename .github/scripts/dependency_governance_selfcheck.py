@@ -1400,12 +1400,43 @@ def check_manifest_lag_is_visible_and_does_not_trigger_recreation_loop() -> None
     assert not assessed.eligible
 
 
+
+def check_stale_proven_go_manifest_uses_native_job_without_comment_loop() -> None:
+    api, assessment = metadata_recreation_fixture(stale=True)
+    production = validate_semantics(
+        api, assessment.ecosystem, assessment.base_sha, assessment.head_sha,
+        assessment.files, assessment.metadata, CONFIG,
+    )
+    assert production["eligible"]
+    assessed = replace(assessment, semantic=production)
+    owner = NativeUpdateOwner()
+    assert request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW) == "version-update"
+    assert len(owner.comments) == 1
+    assert owner.comments[0]["body"].startswith("<!-- dependency-owner-native-update:")
+    assert "@dependabot recreate" not in owner.comments[0]["body"]
+    assert [request[0] for request in owner.requests] == ["POST"]
+    request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW + timedelta(seconds=1))
+    assert len(owner.comments) == 1
+    assert [request[0] for request in owner.requests] == ["POST", "GET"]
+
+    # A fabricated semantic label cannot authorize an unproven manifest.
+    api, assessment = metadata_recreation_fixture(stale=True)
+    api.files[("docker/security-overrides/go.mod", HEAD)] += (
+        "replace golang.org/x/crypto => attacker/fork v0.56.0\n"
+    )
+    assessed = replace(assessment, semantic={"eligible": True, "reasons": [], "changes": []})
+    owner = NativeUpdateOwner()
+    assert request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW) is None
+    assert not owner.requests and not owner.comments and not owner.reviews
+
+
 CHECKS=[
     check_config,check_parsers,check_metadata,check_classification,check_provenance,
     check_signed_go_manifest_authority_accepts_only_bounded_direct_lag,
     check_signed_go_manifest_authority_refuses_changed_risk_and_unbounded_claims,
     check_manifest_lag_never_replaces_signed_provenance_or_required_checks,
     check_manifest_lag_is_visible_and_does_not_trigger_recreation_loop,
+    check_stale_proven_go_manifest_uses_native_job_without_comment_loop,
     check_spoofing,check_go_patch,check_grpc_security_patch,check_go_refusal,check_current_go_override_update,
     check_owner_identity_review_and_refresh,check_action_patch,check_action_refusal,check_docker_semantics,check_run_identity,check_qualification,
     check_targets,check_safe_github_get_retries,check_authenticated_workflow_run_filter,check_workflow_boundary,

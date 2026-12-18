@@ -217,6 +217,9 @@ and builds only from the verified vendor tree. Security findings are not waived.
 Native recreation remains available for unproven inconsistencies. When issue
 comment delivery stalls, the controller records and monitors a GitHub-native
 Dependabot update job instead of looping comments or synthesizing bot commits.
+A proven version-only Go proposal that is merely stale against main uses that
+observable native job path immediately; it does not restart a comment-delivery
+lease on every main advance. Native job acceptance alone never authorizes merge.
 
 ## Stable CI conclusions
 

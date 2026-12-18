@@ -335,7 +335,8 @@ def request_go_metadata_recreation(
 ) -> str | None:
     """Regenerate an internally contradictory signed proposal, never waive its checks."""
     if (assessment.ecosystem != "gomod-security-override" or len(assessment.commits) != 1
-            or assessment.semantic.get("eligible") is True):
+            or (assessment.semantic.get("eligible") is True
+                and assessment.provenance.get("eligible") is True)):
         return None
     now = observed_at if observed_at is not None else datetime.now(UTC)
     if now.tzinfo is None:
@@ -373,7 +374,20 @@ def request_go_metadata_recreation(
         str(change["dependency"]) + " signed dependency-version does not match head go.mod"
         for change in semantic.get("changes") or []
     }
-    if semantic.get("eligible") or not reasons or not set(reasons).issubset(mismatch_reasons):
+    # A version-only manifest already proven by the production semantic
+    # boundary needs only native freshness regeneration, not a dropped comment
+    # and another lease. Recompute the proof before using the native job path.
+    stale_proven_manifest = (
+        provenance.get("reasons") == [stale]
+        and assessment.semantic.get("eligible") is True
+        and validate_go_override(
+            api, assessment.base_sha, head, files, metadata, config,
+            allow_signed_version_lag=True,
+        ).get("eligible") is True
+    )
+    if not stale_proven_manifest and (
+        semantic.get("eligible") or not reasons or not set(reasons).issubset(mismatch_reasons)
+    ):
         return None
     verify_owner_identity(owner_api, config)
     assert owner_api is not None
@@ -400,6 +414,10 @@ def request_go_metadata_recreation(
         )
 
     current_subject()
+    if stale_proven_manifest:
+        return request_native_go_update(
+            api, owner_api, number, assessment, config, current_subject, now
+        )
     comments = owner_api.paginate(f"/issues/{number}/comments")
     marker = f"{OWNER_METADATA_REFRESH_MARKER}{head} -->"
     retry_marker = f"<!-- dependency-owner-metadata-retry:v1:{head} -->"
