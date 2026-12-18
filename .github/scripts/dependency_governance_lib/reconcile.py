@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import re
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .github import GitHubApi
+from .github import GitHubApi, parse_dependabot_metadata
 from .models import Assessment, GovernanceError
 from .qualification import fetch_assessment
+from .provenance import validate_provenance
+from .semantics import validate_go_override
 
 OWNER_REVIEW_MARKER = "<!-- dependency-owner-review:v1:"
 OWNER_APPROVAL_MARKER = "<!-- dependency-owner-approval:v1:"
@@ -160,6 +163,146 @@ def upsert_status_comment(api: GitHubApi, number: int, body: str, config: dict[s
         api.post(f"/issues/{number}/comments", {"body": body})
 
 
+OWNER_METADATA_REFRESH_MARKER = "<!-- dependency-owner-metadata-refresh:v1:"
+
+
+def request_go_metadata_recreation(
+    api: GitHubApi,
+    owner_api: GitHubApi | None,
+    number: int,
+    assessment: Assessment,
+    config: dict[str, Any],
+    *,
+    observed_at: datetime | None = None,
+) -> str | None:
+    """Regenerate an internally contradictory signed proposal, never waive its checks."""
+    if assessment.ecosystem != "gomod-security-override" or len(assessment.commits) != 1:
+        return None
+    now = observed_at if observed_at is not None else datetime.now(UTC)
+    if now.tzinfo is None:
+        raise GovernanceError("metadata recovery clock must be timezone-aware")
+    head = assessment.head_sha
+    if (type(number) is not int or number < 1 or assessment.pull.get("number") != number
+            or not re.fullmatch(r"[0-9a-f]{40}", head)
+            or not re.fullmatch(r"[0-9a-f]{40}", assessment.base_sha)):
+        raise GovernanceError("metadata recovery requires canonical source identities")
+    if config.get("ownerApprovalRequired") is not True:
+        return None
+    stale = "Dependabot commit parent is not the current main SHA"
+    provenance = validate_provenance(
+        assessment.pull, assessment.commits, assessment.base_sha, config, api.repository, now=now
+    )
+    if (provenance.get("provenanceState") != "canonical-dependabot"
+            or provenance.get("reasons") not in ([], [stale])):
+        return None
+    files = assessment.files
+    allowed = set(config["ecosystems"]["gomod-security-override"]["files"])
+    names = [item.get("filename") for item in files]
+    if (not names or len(set(names)) != len(names) or not set(names).issubset(allowed)
+            or any(item.get("status") != "modified" for item in files)):
+        return None
+    # Re-derive semantics from immutable contents and the verified commit's own
+    # metadata, not caller-provided classification or a mutable PR description.
+    metadata = parse_dependabot_metadata(
+        str((assessment.commits[0].get("commit") or {}).get("message") or "")
+    )
+    semantic = validate_go_override(
+        api, assessment.base_sha, head, files, metadata, config
+    )
+    reasons = semantic.get("reasons") or []
+    mismatch_reasons = {
+        str(change["dependency"]) + " signed dependency-version does not match head go.mod"
+        for change in semantic.get("changes") or []
+    }
+    if semantic.get("eligible") or not reasons or not set(reasons).issubset(mismatch_reasons):
+        return None
+    verify_owner_identity(owner_api, config)
+    assert owner_api is not None
+
+    def current_subject() -> None:
+        live = api.get(f"/pulls/{number}")
+        current = api.get("/branches/" + urllib.parse.quote(config["baseBranch"], safe=""))
+        current_sha = str((current.get("commit") or {}).get("sha") or "")
+        proof = validate_provenance(
+            live, assessment.commits, current_sha, config, api.repository, now=now
+        )
+        if (live.get("number") != number or (live.get("head") or {}).get("sha") != head
+                or current_sha != assessment.base_sha
+                or proof.get("provenanceState") != "canonical-dependabot"
+                or proof.get("reasons") not in ([], [stale])):
+            raise GovernanceError("source or accepted main changed before native metadata recreation")
+
+    def owner_signed(item: dict[str, Any]) -> bool:
+        user = item.get("user") or {}
+        return (
+            user.get("login") == config["ownerApprovalLogin"]
+            and user.get("id") == config["ownerApprovalUserId"]
+            and item.get("performed_via_github_app") is None
+        )
+
+    current_subject()
+    comments = owner_api.paginate(f"/issues/{number}/comments")
+    marker = f"{OWNER_METADATA_REFRESH_MARKER}{head} -->"
+    matches = [
+        item for item in comments
+        if owner_signed(item) and marker in str(item.get("body") or "").splitlines()
+    ]
+    if len(matches) > 1:
+        raise GovernanceError("duplicate authenticated exact-head metadata recreation receipts")
+    if not matches:
+        current_subject()
+        receipt = owner_api.post(f"/issues/{number}/comments", {"body": (
+            marker + "\n"
+            "Native recreation requested for an isolated signed Go dependency-version contradiction. "
+            f"Exact source: {head}; observed accepted main: {assessment.base_sha}. "
+            "Only a new canonical signed source with consistent metadata and all exact-head "
+            "CI/security/owner-approval gates may merge. No ref mutation, metadata exception or "
+            "new approval is authorized. One command per unchanged head; bounded lease applies."
+        )})
+        matches = [receipt]
+    receipt = matches[0]
+    receipt_id = receipt.get("id")
+    receipt_body = str(receipt.get("body") or "")
+    if (type(receipt_id) is not int or receipt_id < 1
+            or receipt_body.splitlines().count(marker) != 1
+            or receipt_body.count("<!-- dependency-owner-") != 1):
+        raise GovernanceError("invalid or ambiguous metadata recreation receipt")
+    next_receipts = [
+        item["id"] for item in comments
+        if owner_signed(item) and type(item.get("id")) is int
+        and item["id"] > receipt_id
+        and "<!-- dependency-owner-" in str(item.get("body") or "")
+    ]
+    next_id = min(next_receipts) if next_receipts else None
+    commands = [
+        item for item in comments
+        if owner_signed(item) and item.get("body") == "@dependabot recreate"
+        and type(item.get("id")) is int and item["id"] > receipt_id
+        and (next_id is None or item["id"] < next_id)
+    ]
+    if len(commands) > 1:
+        raise GovernanceError("duplicate executable metadata recreation commands")
+    if not commands:
+        if next_id is not None:
+            raise GovernanceError("metadata receipt has no attributable standalone command")
+        current_subject()
+        owner_api.post(f"/issues/{number}/comments", {"body": "@dependabot recreate"})
+        return "recreate"
+    raw = commands[0].get("created_at")
+    try:
+        issued = datetime.fromisoformat(raw.replace("Z", "+00:00")) if isinstance(raw, str) else None
+    except ValueError:
+        issued = None
+    if issued is None or issued.tzinfo is None or issued.astimezone(UTC) > now:
+        raise GovernanceError("metadata recreation execution timestamp is invalid")
+    if now - issued.astimezone(UTC) >= timedelta(minutes=config["nativeRefreshEscalationMinutes"]):
+        raise GovernanceError(
+            f"native metadata recreation exhausted for PR #{number} at unchanged head {head}; "
+            "no consistent new signed source appeared; refusing false success"
+        )
+    return "recreate"
+
+
 def request_dependabot_refresh(
     owner_api: GitHubApi | None,
     number: int,
@@ -175,7 +318,7 @@ def request_dependabot_refresh(
     interval; no caller can mutate a bot ref or waive any qualification gate.
     """
     stale = "Dependabot commit parent is not the current main SHA"
-    if stale not in assessment.provenance.get("reasons", []):
+    if assessment.provenance.get("reasons", []) != [stale]:
         return None
     verify_owner_identity(owner_api, config)
     assert owner_api is not None
@@ -307,11 +450,19 @@ def reconcile_one(
         return f"PR #{number}: ignored non-Dependabot pull request"
     assessment = fetch_assessment(api, number, config)
     if not assessment.eligible:
-        refresh = request_dependabot_refresh(owner_api, number, assessment, config)
+        try:
+            refresh = request_go_metadata_recreation(api, owner_api, number, assessment, config)
+            if refresh is None:
+                refresh = request_dependabot_refresh(owner_api, number, assessment, config)
+        except GovernanceError as exc:
+            upsert_status_comment(
+                api, number, render_status(assessment, "native recovery failed closed", [str(exc)]), config
+            )
+            raise
         decision = f"native Dependabot {refresh} requested" if refresh else "manual review required"
         upsert_status_comment(api, number, render_status(assessment, decision), config)
         if refresh:
-            return f"PR #{number}: requested Dependabot {refresh} for stale exact head {assessment.head_sha}"
+            return f"PR #{number}: requested Dependabot {refresh} for exact head {assessment.head_sha}"
         return f"PR #{number}: blocked ({'; '.join(assessment.reasons[:3])})"
     if not allow_merge:
         upsert_status_comment(api, number, render_status(assessment, "qualified; merge deferred"), config)
