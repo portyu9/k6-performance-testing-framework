@@ -214,6 +214,62 @@ def security_patch_selfcheck() -> bool:
     return all(validate_runtime_security_patch(candidate) for candidate in tampered)
 
 
+# Ordered executable graph lifecycle, not version values copied from a bot PR.
+# A minor transitive upgrade may introduce imports absent from upstream go.sum.
+# Tidy must run before the final exact-override check and vendoring; otherwise
+# every deterministic build gate can strand the corresponding security update.
+BUILD_GRAPH_COMMANDS = (
+    'GOFLAGS=-mod=mod go get "${MODULE}@${VERSION}"',
+    "GOFLAGS=-mod=mod go mod tidy",
+    "GOFLAGS=-mod=readonly go list -m -f '{{.Version}}'",
+    "go mod verify",
+    "go mod vendor",
+    "go build -mod=vendor -trimpath -o /out/k6",
+)
+
+
+def validate_builder_graph(text: str) -> list[str]:
+    executable = executable_docker_text(text)
+    normalized = " ".join(executable.replace("\\\n", " ").split())
+    errors: list[str] = []
+    positions: list[int] = []
+    for command in BUILD_GRAPH_COMMANDS:
+        if normalized.count(command) != 1:
+            errors.append("builder must execute exactly once: " + command)
+        positions.append(normalized.find(command))
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        errors.append("builder must resolve, re-verify exact pins, verify integrity, vendor, then compile")
+    if executable.count("ENV GOTOOLCHAIN=local") != 1:
+        errors.append("builder must retain the digest-pinned local Go toolchain")
+    for bypass in ("GOSUMDB=off", "GONOSUMDB=*", "GOINSECURE=", "|| true"):
+        if bypass in normalized:
+            errors.append("builder must not suppress graph or checksum failures: " + bypass)
+    return errors
+
+
+def builder_graph_selfcheck() -> bool:
+    valid = "ENV GOTOOLCHAIN=local\nRUN " + " && ".join(BUILD_GRAPH_COMMANDS)
+    if validate_builder_graph(valid):
+        return False
+    get, tidy, pins, verify, vendor, build = BUILD_GRAPH_COMMANDS
+    rejected = [
+        valid.replace(" && " + tidy, ""),
+        valid.replace(get + " && " + tidy, tidy + " && " + get),
+        valid.replace(tidy + " && " + pins, pins + " && " + tidy),
+        valid.replace(" && " + verify, ""),
+        valid.replace(verify + " && " + vendor, vendor + " && " + verify),
+        valid.replace(build, build.replace("-mod=vendor", "-mod=mod")),
+        valid.replace("ENV GOTOOLCHAIN=local", "ENV GOTOOLCHAIN=auto"),
+        valid.replace(tidy, tidy + " || true"),
+        valid + "\nENV GOSUMDB=off",
+        valid + "\nENV GONOSUMDB=*",
+        valid + "\nENV GOINSECURE=example.invalid",
+        valid + "\nRUN " + tidy,
+        valid.replace(" && " + tidy, "") + "\n# " + tidy,
+    ]
+    return all(validate_builder_graph(candidate) for candidate in rejected)
+
+
 def main() -> int:
     text = DOCKERFILE.read_text(encoding="utf-8")
     errors: list[str] = []
@@ -222,6 +278,9 @@ def main() -> int:
         errors.append("security override parser self-check failed")
     if not security_patch_selfcheck():
         errors.append("runtime signed-package security patch self-check failed")
+    if not builder_graph_selfcheck():
+        errors.append("complete builder graph lifecycle self-check failed")
+    errors.extend(validate_builder_graph(text))
 
     version_match = K6_VERSION_RE.search(text)
     commit_match = K6_COMMIT_RE.search(text)
@@ -302,7 +361,7 @@ def main() -> int:
         "test \"$(wc -l < /tmp/k6-security-overrides.txt)\" -eq 3",
         "golang.org/x/crypto|golang.org/x/net|google.golang.org/grpc",
         'GOFLAGS=-mod=mod go get "${MODULE}@${VERSION}"',
-        "GOFLAGS=-mod=mod go list -m -f '{{.Version}}'",
+        "GOFLAGS=-mod=readonly go list -m -f '{{.Version}}'",
         "go mod vendor",
     )
     for token in required_override_tokens:

@@ -11,6 +11,8 @@ ARG K6_VERSION
 ARG K6_COMMIT
 ARG TARGETOS
 ARG TARGETARCH
+# Never replace the digest-pinned build toolchain through automatic downloads.
+ENV GOTOOLCHAIN=local
 
 WORKDIR /src/k6
 RUN apk add --no-cache git=~2
@@ -23,7 +25,9 @@ RUN git init . \
 # Emergency compiled-dependency security overrides live in a deliberately
 # minimal repository-owned Go module. Each allowlisted version is applied to
 # the ephemeral upstream checkout, verified after Go's module selection, and
-# then vendored before compilation. The k6 release tag/commit remain unchanged.
+# Complete the graph and checksums (including newly imported transitive modules)
+# before re-verifying exact overrides, checking module integrity, and vendoring.
+# Compilation is vendor-only; the k6 release tag/commit remain unchanged.
 COPY docker/security-overrides/go.mod /tmp/k6-security-overrides.mod
 RUN awk ' \
       $1 == "require" && NF == 3 { print $2, $3; next } \
@@ -38,12 +42,14 @@ RUN awk ' \
            *) echo "unsupported security override: ${MODULE}" >&2; exit 1 ;; \
          esac; \
        done < /tmp/k6-security-overrides.txt \
+    && GOFLAGS=-mod=mod go mod tidy \
     && while read -r MODULE VERSION; do \
-         test "$(GOFLAGS=-mod=mod go list -m -f '{{.Version}}' "${MODULE}")" = "${VERSION}"; \
+         test "$(GOFLAGS=-mod=readonly go list -m -f '{{.Version}}' "${MODULE}")" = "${VERSION}"; \
        done < /tmp/k6-security-overrides.txt \
+    && go mod verify \
     && go mod vendor \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-       go build -trimpath -o /out/k6
+       go build -mod=vendor -trimpath -o /out/k6
 
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 ARG K6_VERSION
