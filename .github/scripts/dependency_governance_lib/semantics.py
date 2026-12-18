@@ -80,6 +80,8 @@ def validate_go_override(
     files: list[dict[str, Any]],
     metadata: list[dict[str, str]],
     config: dict[str, Any],
+    *,
+    allow_signed_version_lag: bool = False,
 ) -> dict[str, Any]:
     reasons = validate_manual_path_scope(files, config)
     policy = config["ecosystems"]["gomod-security-override"]
@@ -129,7 +131,7 @@ def validate_go_override(
     # recalculation. They do not authorize a new direct dependency or changes
     # to non-go.mod/go.sum paths; signed source provenance and the required
     # security / CI qualification remain mandatory.
-    changes: list[dict[str, str]] = []
+    changes: list[dict[str, Any]] = []
     for dependency in sorted(set(base_direct) & set(head_direct)):
         old_text, new_text = base_direct[dependency], head_direct[dependency]
         if old_text == new_text:
@@ -178,7 +180,33 @@ def validate_go_override(
             ):
                 reasons.append(f"{dependency} signed minor metadata does not describe a minor-line increase")
         if normalize_version(item.get("version", "")) != normalize_version(change["to"]):
-            reasons.append(f"{dependency} signed dependency-version does not match head go.mod")
+            # Dependabot can retain a prior commit summary after rebase/recreate
+            # (upstream issue4821). The verified commit tree still signs go.mod.
+            # Permit only a direct, same-major, monotonic summary lag inside the
+            # actual permitted patch/minor update. All other semantic failures
+            # above remain authoritative; this does not establish provenance,
+            # current-base freshness, qualification or owner approval.
+            signed_version = semver_tuple(item.get("version", ""))
+            bounded_lag = (
+                allow_signed_version_lag
+                and dependency in direct_changes
+                and old_version is not None and new_version is not None
+                and signed_version is not None
+                and old_version[0] == signed_version[0] == new_version[0]
+                and old_version <= signed_version < new_version
+                and new_version > old_version
+                and (
+                    ("semver-patch" in update_type
+                     and old_version[:2] == signed_version[:2] == new_version[:2])
+                    or ("semver-minor" in update_type and new_version[1] > old_version[1])
+                )
+            )
+            if bounded_lag:
+                change["signedVersion"] = item["version"]
+                change["metadataLagAccepted"] = True
+                change["versionAuthority"] = "verified-signed-manifest"
+            else:
+                reasons.append(f"{dependency} signed dependency-version does not match head go.mod")
 
     go_sum = "docker/security-overrides/go.sum"
     if go_sum in names:
@@ -530,7 +558,11 @@ def validate_semantics(
     if ecosystem == "docker":
         return validate_docker(files, metadata, config)
     if ecosystem == "gomod-security-override":
-        return validate_go_override(api, base_sha, head_sha, files, metadata, config)
+        # This semantic proof composes with independent canonical signed-source,
+        # exact-current-base, workflow qualification and owner-review proofs.
+        return validate_go_override(
+            api, base_sha, head_sha, files, metadata, config, allow_signed_version_lag=True
+        )
     if ecosystem == "github-actions":
         return validate_actions(files, metadata, config)
     return {

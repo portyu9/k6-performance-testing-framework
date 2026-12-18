@@ -18,6 +18,7 @@ from dependency_governance_lib.models import Assessment, GovernanceError
 from dependency_governance_lib.github import GitHubApi
 from dependency_governance_lib.runner import verify_scheduled_owner_readiness
 from dependency_governance_lib.qualification import validate_qualification
+from dependency_governance_lib.semantics import validate_semantics
 from dependency_governance_lib.reconcile import (
     ensure_owner_review_and_approval,
     has_exact_owner_approval,
@@ -25,6 +26,7 @@ from dependency_governance_lib.reconcile import (
     request_go_metadata_recreation,
     request_native_go_update,
     reconcile_one,
+    render_status,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1263,8 +1265,178 @@ def check_native_api_version_is_explicit_and_legacy_requests_unchanged() -> None
     assert versions == ["2022-11-28", "2026-03-10"]
 
 
+
+def check_signed_go_manifest_authority_accepts_only_bounded_direct_lag() -> None:
+    path = "docker/security-overrides/go.mod"
+    cases = [
+        ("0.56.0", "0.55.0", "version-update:semver-minor"),
+        ("0.57.0", "0.56.0", "version-update:semver-minor"),
+        ("0.55.2", "0.55.1", "version-update:semver-patch"),
+        ("0.55.2", "0.55.0", "security-update:semver-patch"),
+    ]
+    for selected, summary, update_type in cases:
+        api = FakeApi({(path, BASE): go_model(), (path, HEAD): go_model(x_crypto=selected)})
+        metadata = go_metadata(("golang.org/x/crypto", summary, update_type))
+        strict = gov.validate_go_override(api, BASE, HEAD, [{"filename": path}], metadata, CONFIG)
+        assert not strict["eligible"], "strict diagnostic utility must retain exact equality"
+        actual = validate_semantics(api, "gomod-security-override", BASE, HEAD,
+                                    [{"filename": path}], metadata, CONFIG)
+        assert actual["eligible"], actual["reasons"]
+        assert actual["changes"] == [{
+            "dependency": "golang.org/x/crypto", "from": "v0.55.0", "to": "v" + selected,
+            "signedVersion": summary, "metadataLagAccepted": True,
+            "versionAuthority": "verified-signed-manifest",
+        }]
+
+
+def check_signed_go_manifest_authority_refuses_changed_risk_and_unbounded_claims() -> None:
+    path = "docker/security-overrides/go.mod"
+    cases = [
+        ("0.56.0", "0.54.9", "version-update:semver-minor"),
+        ("0.56.0", "0.57.0", "version-update:semver-minor"),
+        ("0.56.0", "1.0.0", "version-update:semver-minor"),
+        ("0.56.0", "invalid", "version-update:semver-minor"),
+        ("0.56.0", "0.55.1-rc.1", "version-update:semver-minor"),
+        ("1.0.0", "0.56.0", "version-update:semver-minor"),
+        ("0.54.0", "0.53.0", "version-update:semver-minor"),
+        ("0.56.0-rc.1", "0.55.1", "version-update:semver-minor"),
+        ("0.56.0", "0.55.1", "version-update:semver-patch"),
+        ("0.55.2", "0.55.1", "version-update:semver-minor"),
+        ("0.56.0", "0.55.1", "version-update:semver-major"),
+        ("0.56.0", "0.55.1", "unknown"),
+    ]
+    for selected, summary, update_type in cases:
+        api = FakeApi({(path, BASE): go_model(), (path, HEAD): go_model(x_crypto=selected)})
+        actual = validate_semantics(
+            api, "gomod-security-override", BASE, HEAD, [{"filename": path}],
+            go_metadata(("golang.org/x/crypto", summary, update_type)), CONFIG,
+        )
+        assert not actual["eligible"], (selected, summary, update_type)
+    for mutation in ("direct-set", "replace", "module", "go-version", "indirect-downgrade",
+                     "unexpected-file", "wrong-name", "wrong-type", "duplicate-name", "sum-content"):
+        api = FakeApi({(path, BASE): go_model(), (path, HEAD): go_model(x_crypto="0.56.0")})
+        files = [{"filename": path}]
+        metadata = go_metadata(("golang.org/x/crypto", "0.55.1", "version-update:semver-minor"))
+        if mutation == "direct-set":
+            api.files[(path, HEAD)] += "require example.invalid/other v1.0.0\n"
+        elif mutation == "replace":
+            api.files[(path, HEAD)] += "replace golang.org/x/crypto => attacker/fork v0.56.0\n"
+        elif mutation == "module":
+            api.files[(path, HEAD)] = api.files[(path, HEAD)].replace("module github.com", "module attacker.invalid")
+        elif mutation == "go-version":
+            api.files[(path, HEAD)] = api.files[(path, HEAD)].replace("go 1.26.0", "go 1.27.0")
+        elif mutation == "indirect-downgrade":
+            api.files[(path, HEAD)] = go_model(x_crypto="0.56.0", indirect="0.47.0")
+        elif mutation == "unexpected-file":
+            files.append({"filename": ".github/workflows/security.yml"})
+        elif mutation == "wrong-name":
+            metadata[0]["name"] = "example.invalid/other"
+        elif mutation == "wrong-type":
+            metadata[0]["dependencyType"] = "indirect:production"
+        elif mutation == "duplicate-name":
+            metadata.append(dict(metadata[0]))
+        else:
+            files.append({"filename": "docker/security-overrides/go.sum"})
+            api.files[("docker/security-overrides/go.sum", HEAD)] = "not a module checksum\n"
+        result = validate_semantics(api, "gomod-security-override", BASE, HEAD, files, metadata, CONFIG)
+        assert not result["eligible"], mutation
+
+    # Indirect-only updates retain exact version-summary equality.
+    api = FakeApi({(path, BASE): go_model(), (path, HEAD): go_model(indirect="0.50.0")})
+    indirect = [{
+        "name": "golang.org/x/sys", "version": "0.49.0",
+        "dependencyType": "indirect:production", "updateType": "version-update:semver-minor",
+    }]
+    assert not validate_semantics(api, "gomod-security-override", BASE, HEAD,
+                                  [{"filename": path}], indirect, CONFIG)["eligible"]
+
+
+def check_manifest_lag_never_replaces_signed_provenance_or_required_checks() -> None:
+    path = "docker/security-overrides/go.mod"
+    api = FakeApi({(path, BASE): go_model(), (path, HEAD): go_model(x_crypto="0.56.0")})
+    metadata = go_metadata(("golang.org/x/crypto", "0.55.1", "version-update:semver-minor"))
+    semantic = validate_semantics(api, "gomod-security-override", BASE, HEAD,
+                                  [{"filename": path}], metadata, CONFIG)
+    assert semantic["eligible"]
+    for mutation in ("unsigned", "imposter", "stale", "manual", "fork", "pending", "failed"):
+        candidate = pull()
+        signed = commit(meta("golang.org/x/crypto", "0.55.1", "version-update:semver-minor"))
+        qualification = {"eligible": True, "reasons": [], "runs": []}
+        if mutation == "unsigned":
+            signed["commit"]["verification"]["verified"] = False
+        elif mutation == "imposter":
+            candidate["user"]["id"] = 1
+        elif mutation == "stale":
+            signed["parents"] = [{"sha": OLD}]
+        elif mutation == "manual":
+            candidate["labels"] = [{"name": "manual-review"}]
+        elif mutation == "fork":
+            candidate["head"]["repo"]["full_name"] = "attacker/fork"
+        else:
+            qualification = {"eligible": False, "reasons": [mutation], "runs": []}
+        provenance = gov.validate_provenance(candidate, [signed], BASE, CONFIG, REPO, now=NOW)
+        assessed = Assessment(
+            pull=candidate, base_sha=BASE, head_sha=HEAD, files=[{"filename": path}],
+            commits=[signed], ecosystem="gomod-security-override", provenance=provenance,
+            metadata=metadata, semantic=semantic, qualification=qualification,
+        )
+        assert not assessed.eligible, mutation
+
+
+def check_manifest_lag_is_visible_and_does_not_trigger_recreation_loop() -> None:
+    api, assessment = metadata_recreation_fixture()
+    semantic = validate_semantics(
+        api, "gomod-security-override", assessment.base_sha, assessment.head_sha,
+        assessment.files, assessment.metadata, CONFIG,
+    )
+    assert semantic["eligible"]
+    assessed = replace(assessment, semantic=semantic)
+    rendered = render_status(assessed, "awaiting exact-head qualification")
+    assert "signed manifest authority" in rendered
+    assert "stale signed summary:" in rendered and "0.55.1" in rendered and "v0.56.0" in rendered
+    # Even pending qualification must not repeatedly recreate an already proven
+    # version-only manifest; later checks, not metadata rewriting, are required.
+    assert request_go_metadata_recreation(api, None, 17, assessed, CONFIG, observed_at=NOW) is None
+    assert not assessed.eligible
+
+
+
+def check_stale_proven_go_manifest_uses_native_job_without_comment_loop() -> None:
+    api, assessment = metadata_recreation_fixture(stale=True)
+    production = validate_semantics(
+        api, assessment.ecosystem, assessment.base_sha, assessment.head_sha,
+        assessment.files, assessment.metadata, CONFIG,
+    )
+    assert production["eligible"]
+    assessed = replace(assessment, semantic=production)
+    owner = NativeUpdateOwner()
+    assert request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW) == "version-update"
+    assert len(owner.comments) == 1
+    assert owner.comments[0]["body"].startswith("<!-- dependency-owner-native-update:")
+    assert "@dependabot recreate" not in owner.comments[0]["body"]
+    assert [request[0] for request in owner.requests] == ["POST"]
+    request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW + timedelta(seconds=1))
+    assert len(owner.comments) == 1
+    assert [request[0] for request in owner.requests] == ["POST", "GET"]
+
+    # A fabricated semantic label cannot authorize an unproven manifest.
+    api, assessment = metadata_recreation_fixture(stale=True)
+    api.files[("docker/security-overrides/go.mod", HEAD)] += (
+        "replace golang.org/x/crypto => attacker/fork v0.56.0\n"
+    )
+    assessed = replace(assessment, semantic={"eligible": True, "reasons": [], "changes": []})
+    owner = NativeUpdateOwner()
+    assert request_go_metadata_recreation(api, owner, 17, assessed, CONFIG, observed_at=NOW) is None
+    assert not owner.requests and not owner.comments and not owner.reviews
+
+
 CHECKS=[
     check_config,check_parsers,check_metadata,check_classification,check_provenance,
+    check_signed_go_manifest_authority_accepts_only_bounded_direct_lag,
+    check_signed_go_manifest_authority_refuses_changed_risk_and_unbounded_claims,
+    check_manifest_lag_never_replaces_signed_provenance_or_required_checks,
+    check_manifest_lag_is_visible_and_does_not_trigger_recreation_loop,
+    check_stale_proven_go_manifest_uses_native_job_without_comment_loop,
     check_spoofing,check_go_patch,check_grpc_security_patch,check_go_refusal,check_current_go_override_update,
     check_owner_identity_review_and_refresh,check_action_patch,check_action_refusal,check_docker_semantics,check_run_identity,check_qualification,
     check_targets,check_safe_github_get_retries,check_authenticated_workflow_run_filter,check_workflow_boundary,
