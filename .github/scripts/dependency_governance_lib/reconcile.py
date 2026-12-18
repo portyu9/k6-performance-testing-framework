@@ -138,7 +138,13 @@ def render_status(assessment: Assessment, decision: str, extra: list[str] | None
                     f"- `{change['action']}` -> `{change['version']}` in `{change['file']}`{lag}"
                 )
             else:
-                lines.append(f"- `{change.get('dependency')}`: `{change.get('from')}` -> `{change.get('to')}`")
+                summary = f"- `{change.get('dependency')}`: `{change.get('from')}` -> `{change.get('to')}`"
+                if change.get("metadataLagAccepted"):
+                    summary += (
+                        f" (signed manifest authority; stale signed summary: `{change.get('signedVersion')}`; "
+                        "bounded same-major patch/minor lag)"
+                    )
+                lines.append(summary)
     if reasons:
         lines.extend(["", "Blocking reasons:"])
         lines.extend(f"- {reason}" for reason in reasons[:30])
@@ -328,7 +334,8 @@ def request_go_metadata_recreation(
     observed_at: datetime | None = None,
 ) -> str | None:
     """Regenerate an internally contradictory signed proposal, never waive its checks."""
-    if assessment.ecosystem != "gomod-security-override" or len(assessment.commits) != 1:
+    if (assessment.ecosystem != "gomod-security-override" or len(assessment.commits) != 1
+            or assessment.semantic.get("eligible") is True):
         return None
     now = observed_at if observed_at is not None else datetime.now(UTC)
     if now.tzinfo is None:

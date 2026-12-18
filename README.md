@@ -190,6 +190,34 @@ The built image is **not claimed to be bit-for-bit reproducible from the Git com
 
 Runtime-marker updates are eligible for autonomous qualification only after the trusted dependency controller synchronizes explicit source version/commit provenance and the repaired exact head passes runtime, smoke, extended, security, and docs gates.
 
+## Dependency update authority
+
+Autonomous Go override decisions derive the selected version from the exact
+GitHub-verified Dependabot commit's manifest tree, not from its pull-request title
+or an assumed-current commit summary. Dependabot can retain an old summary after
+rebase or recreation ([upstream issue 4821](https://github.com/dependabot/dependabot-core/issues/4821)).
+
+A stale direct-dependency summary is accepted only when
+**accepted base version <= signed summary version < selected manifest version**,
+all three are stable semantic versions on the same major line, and the actual
+change still satisfies its declared permitted patch/minor class. Dependency
+identity/type, direct-module set, module path, Go directive and checksum-only
+file scope must remain valid. Ahead-of-manifest or below-base summaries, major
+upgrades, downgrades, prereleases, unknown update classes, indirect-only summary
+mismatches and unrelated edits are rejected. The governance status explicitly
+shows both the selected version and the lagging summary.
+
+This semantic proof is not merge authority by itself. Canonical signed-source
+identity, exact-current-main parentage, every required exact-head workflow and
+stable gate, independently authenticated owner approval, and a final live
+head/base recheck remain mandatory. The image build re-verifies the exact
+selected override versions after graph resolution, verifies downloaded modules,
+and builds only from the verified vendor tree. Security findings are not waived.
+
+Native recreation remains available for unproven inconsistencies. When issue
+comment delivery stalls, the controller records and monitors a GitHub-native
+Dependabot update job instead of looping comments or synthesizing bot commits.
+
 ## Stable CI conclusions
 
 | Stable status | Responsibility |
