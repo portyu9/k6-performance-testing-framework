@@ -8,6 +8,7 @@ import subprocess
 import urllib.error
 from unittest.mock import patch
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from dependency_governance_lib.reconcile import (
     ensure_owner_review_and_approval,
     has_exact_owner_approval,
     request_dependabot_refresh,
+    request_go_metadata_recreation,
+    reconcile_one,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -848,12 +851,248 @@ def check_scheduled_owner_credential_readiness() -> None:
         assert verify_scheduled_owner_readiness(name, None, CONFIG) == {"checked": False}
 
 
+
+def metadata_recreation_fixture(*, stale: bool = False) -> tuple[Any, Assessment]:
+    filename = "docker/security-overrides/go.mod"
+    current = NEW if stale else BASE
+    proposal = pull()
+    signed = commit(meta("golang.org/x/crypto", "0.55.1", "version-update:semver-minor"))
+    metadata = gov.parse_dependabot_metadata(signed["commit"]["message"])
+
+    class SourceApi(FakeApi):
+        def __init__(self) -> None:
+            super().__init__({
+                (filename, current): go_model(),
+                (filename, HEAD): go_model(x_crypto="0.56.0"),
+            })
+            self.live = deepcopy(proposal)
+            self.main = current
+            self.calls: list[str] = []
+
+        def get(self, path: str) -> dict[str, Any]:
+            self.calls.append(path)
+            if path == "/pulls/17":
+                return deepcopy(self.live)
+            if path == "/branches/main":
+                return {"commit": {"sha": self.main}}
+            raise AssertionError(path)
+
+    api = SourceApi()
+    files = [{"filename": filename, "status": "modified"}]
+    semantic = gov.validate_go_override(api, current, HEAD, files, metadata, CONFIG)
+    assert semantic["reasons"] == [
+        "golang.org/x/crypto signed dependency-version does not match head go.mod"
+    ]
+    assessment = Assessment(
+        pull=proposal, base_sha=current, head_sha=HEAD, files=files, commits=[signed],
+        ecosystem="gomod-security-override",
+        provenance=gov.validate_provenance(proposal, [signed], current, CONFIG, REPO, now=NOW),
+        metadata=metadata, semantic=semantic,
+        qualification={"eligible": False, "reasons": ["pending exact-head CI"], "runs": []},
+    )
+    return api, assessment
+
+
+def check_go_metadata_recreation_lifecycle() -> None:
+    lease = timedelta(minutes=CONFIG["nativeRefreshEscalationMinutes"])
+    for stale in (False, True):
+        api, assessment = metadata_recreation_fixture(stale=stale)
+        owner = OwnerApi()
+        assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) == "recreate"
+        assert len(owner.comments) == 2
+        assert owner.comments[0]["body"].startswith("<!-- dependency-owner-metadata-refresh:v1:" + HEAD)
+        assert "@dependabot" not in owner.comments[0]["body"]
+        assert owner.comments[1]["body"] == "@dependabot recreate"
+        owner.comments[1]["created_at"] = NOW.isoformat()
+        owner.comments[1]["reactions"] = {"+1": 1}
+        assert request_go_metadata_recreation(
+            api, owner, 17, assessment, CONFIG, observed_at=NOW + lease - timedelta(seconds=1)
+        ) == "recreate"
+        assert len(owner.comments) == 2 and not owner.reviews
+        advanced = "5" * 40
+        api.files[("docker/security-overrides/go.mod", advanced)] = go_model()
+        api.main = advanced
+        changed_base = replace(assessment, base_sha=advanced)
+        assert request_go_metadata_recreation(
+            api, owner, 17, changed_base, CONFIG, observed_at=NOW + timedelta(seconds=1)
+        ) == "recreate"
+        assert len(owner.comments) == 2, "main advance must not reset native metadata lease"
+        try:
+            request_go_metadata_recreation(api, owner, 17, changed_base, CONFIG, observed_at=NOW + lease)
+        except GovernanceError as exc:
+            assert "metadata recreation exhausted" in str(exc)
+        else:
+            raise AssertionError("unchanged contradictory source was reported successful after expiry")
+        assert len(owner.comments) == 2 and not owner.reviews
+
+
+def check_go_metadata_recreation_refuses_untrusted_or_mixed_changes() -> None:
+    mutations = [
+        lambda a: a.commits[0]["commit"]["verification"].update(verified=False),
+        lambda a: a.pull["user"].update(id=1),
+        lambda a: a.pull["head"]["repo"].update(full_name="attacker/fork"),
+        lambda a: a.pull.update(labels=[{"name": "manual-review"}]),
+        lambda a: a.pull.update(state="closed"),
+        lambda a: a.files.append({"filename": "README.md", "status": "modified"}),
+        lambda a: a.files[0].update(status="removed"),
+        lambda a: a.commits.append(deepcopy(a.commits[0])),
+    ]
+    for mutate in mutations:
+        api, assessment = metadata_recreation_fixture()
+        mutate(assessment)
+        owner = OwnerApi()
+        assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) is None
+        assert not owner.comments and not owner.reviews
+    for version in ("0.54.0", "1.56.0", "0.56.0-beta.1"):
+        api, assessment = metadata_recreation_fixture()
+        api.files[("docker/security-overrides/go.mod", HEAD)] = go_model(x_crypto=version)
+        owner = OwnerApi()
+        assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) is None
+        assert not owner.comments
+    api, assessment = metadata_recreation_fixture()
+    api.files[("docker/security-overrides/go.mod", HEAD)] += "\nreplace golang.org/x/crypto => attacker/fork v0.56.0\n"
+    owner = OwnerApi()
+    assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) is None
+    assert not owner.comments
+    # The source's signed metadata, not a fabricated assessment reason, is authoritative.
+    api, assessment = metadata_recreation_fixture()
+    assessment.commits[0]["commit"]["message"] = commit(meta(
+        "golang.org/x/crypto", "0.56.0", "version-update:semver-minor"
+    ))["commit"]["message"]
+    assert request_go_metadata_recreation(api, OwnerApi(), 17, assessment, CONFIG, observed_at=NOW) is None
+
+
+def check_go_metadata_recreation_refuses_identity_and_races() -> None:
+    for owner in (None, OwnerApi("github-actions[bot]", 41898282)):
+        api, assessment = metadata_recreation_fixture()
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        except GovernanceError:
+            pass
+        else:
+            raise AssertionError("metadata recreation accepted an untrusted owner")
+    for field in ("head", "main", "closed", "label"):
+        api, assessment = metadata_recreation_fixture()
+        if field == "head":
+            api.live["head"]["sha"] = NEW
+        elif field == "main":
+            api.main = NEW
+        elif field == "closed":
+            api.live["state"] = "closed"
+        else:
+            api.live["labels"] = [{"name": "manual-review"}]
+        owner = OwnerApi()
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        except GovernanceError as exc:
+            assert "changed before native metadata" in str(exc)
+        else:
+            raise AssertionError("metadata recreation ignored live source/main race")
+        assert not owner.comments and not owner.reviews
+
+
+def check_go_metadata_recreation_resumes_interrupted_command() -> None:
+    api, assessment = metadata_recreation_fixture()
+
+    class InterruptedOwner(OwnerApi):
+        fail_once = True
+        def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if payload.get("body") == "@dependabot recreate" and self.fail_once:
+                self.fail_once = False
+                raise GovernanceError("injected executable command interruption")
+            return super().post(path, payload)
+
+    owner = InterruptedOwner()
+    try:
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+    except GovernanceError as exc:
+        assert "interruption" in str(exc)
+    else:
+        raise AssertionError("injected interruption did not surface")
+    assert len(owner.comments) == 1
+    assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) == "recreate"
+    owner.comments[1]["created_at"] = NOW.isoformat()
+    assert len(owner.comments) == 2
+    assert request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW) == "recreate"
+    assert len(owner.comments) == 2 and not owner.reviews
+
+
+def check_go_metadata_recreation_history_and_clock_boundaries() -> None:
+    for variant in ("receipt", "command", "other-head", "invalid-clock", "future-clock", "naive-clock"):
+        api, assessment = metadata_recreation_fixture()
+        owner = OwnerApi()
+        request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        owner.comments[1]["created_at"] = NOW.isoformat()
+        if variant == "receipt":
+            owner.comments.append(dict(owner.comments[0], id=3))
+        elif variant == "command":
+            owner.comments.append(dict(owner.comments[1], id=3))
+        elif variant == "other-head":
+            owner.comments.insert(1, {
+                "id": 2, "user": dict(owner.identity),
+                "body": "<!-- dependency-owner-metadata-refresh:v1:" + NEW + " -->",
+            })
+            owner.comments[-1]["id"] = 3
+        else:
+            owner.comments[1]["created_at"] = {
+                "invalid-clock": "invalid",
+                "future-clock": (NOW + timedelta(minutes=1)).isoformat(),
+                "naive-clock": NOW.replace(tzinfo=None).isoformat(),
+            }[variant]
+        count = len(owner.comments)
+        try:
+            request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+        except GovernanceError:
+            pass
+        else:
+            raise AssertionError("ambiguous/unattributed metadata history accepted: " + variant)
+        assert len(owner.comments) == count and not owner.reviews
+    api, assessment = metadata_recreation_fixture()
+    owner = OwnerApi()
+    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+    for item in owner.comments:
+        item["performed_via_github_app"] = {"id": 15368}
+    request_go_metadata_recreation(api, owner, 17, assessment, CONFIG, observed_at=NOW)
+    assert len(owner.comments) == 4, "app-attributed owner impersonation must not suppress real command"
+
+
+def check_go_metadata_recreation_failures_are_visible_and_not_merge_authority() -> None:
+    api, assessment = metadata_recreation_fixture()
+    with (
+        patch("dependency_governance_lib.reconcile.fetch_assessment", return_value=assessment),
+        patch("dependency_governance_lib.reconcile.request_go_metadata_recreation",
+              side_effect=GovernanceError("native metadata recreation exhausted")),
+        patch("dependency_governance_lib.reconcile.upsert_status_comment") as status,
+        patch("dependency_governance_lib.reconcile.merge_exact_head") as merge,
+    ):
+        try:
+            reconcile_one(api, OwnerApi(), 17, CONFIG, True)
+        except GovernanceError:
+            pass
+        else:
+            raise AssertionError("metadata exhaustion failed to fail reconciliation")
+        assert "native recovery failed closed" in status.call_args.args[2]
+        assert "metadata recreation exhausted" in status.call_args.args[2]
+        merge.assert_not_called()
+    bad = owner_assessment(stale=True)
+    bad.provenance["reasons"].append("Dependabot commit signature is not verified")
+    owner = OwnerApi()
+    assert request_dependabot_refresh(owner, 17, bad, CONFIG, observed_at=NOW) is None
+    assert not owner.comments
+
+
 CHECKS=[
     check_config,check_parsers,check_metadata,check_classification,check_provenance,
     check_spoofing,check_go_patch,check_grpc_security_patch,check_go_refusal,check_current_go_override_update,
     check_owner_identity_review_and_refresh,check_action_patch,check_action_refusal,check_docker_semantics,check_run_identity,check_qualification,
     check_targets,check_safe_github_get_retries,check_authenticated_workflow_run_filter,check_workflow_boundary,
     check_scheduled_owner_credential_readiness,
+    check_go_metadata_recreation_lifecycle,
+    check_go_metadata_recreation_refuses_untrusted_or_mixed_changes,
+    check_go_metadata_recreation_refuses_identity_and_races,
+    check_go_metadata_recreation_resumes_interrupted_command,
+    check_go_metadata_recreation_history_and_clock_boundaries,
+    check_go_metadata_recreation_failures_are_visible_and_not_merge_authority,
 ]
 if __name__ == '__main__':
     for check in CHECKS: check()
