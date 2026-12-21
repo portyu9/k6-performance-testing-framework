@@ -28,6 +28,7 @@ jobs:
           python3 .github/scripts/validate_workflow_pins.py
           python3 .github/scripts/validate_runtime_provenance.py
           python3 .github/scripts/validate_security_stack.py
+          python3 .github/scripts/validate_scanner_updates.py
           python3 -m py_compile .github/scripts/validate_codeql_sarif.py .github/scripts/validate_codeql_sarif_selfcheck.py .github/scripts/validate_security_evidence.py .github/scripts/validate_security_evidence_selfcheck.py
           python3 .github/scripts/validate_codeql_sarif_selfcheck.py
           python3 .github/scripts/validate_security_evidence_selfcheck.py
@@ -46,13 +47,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Initialize CodeQL for JavaScript, Python, and Actions
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: javascript-typescript,python,actions
           queries: security-extended
       - name: Analyze JavaScript, Python, and Actions
         id: analyze-source
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           output: reports/security/codeql-source
       - name: Enforce zero CodeQL source alerts
@@ -87,7 +88,7 @@ jobs:
           go-version-file: docker/security-overrides/go.mod
           cache: false
       - name: Initialize CodeQL for Go
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: go
           build-mode: manual
@@ -97,7 +98,7 @@ jobs:
         run: go test -mod=mod ./...
       - name: Analyze Go
         id: analyze-go
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:go
           output: reports/security/codeql-go

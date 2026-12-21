@@ -77,7 +77,8 @@
     ".github/scripts/validate_security_evidence_selfcheck.py",
     ".github/scripts/validate_security_stack.py",
     ".github/workflows/dependency-governance.yml",
-    ".github/workflows/security.yml"
+    ".github/workflows/security.yml",
+    ".github/scripts/validate_scanner_updates.py"
   ],
   "ecosystems": {
     "docker": {
