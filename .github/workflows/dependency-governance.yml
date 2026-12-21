@@ -13,6 +13,7 @@ on:
       - '.github/scripts/dependency_recovery_selfcheck.py'
       - '.github/scripts/dependency_repair.py'
       - '.github/scripts/dependency_repair_selfcheck.py'
+      - '.github/scripts/validate_scanner_updates.py'
       - '.github/workflows/dependency-governance.yml'
   push:
     branches: [main]
@@ -42,6 +43,7 @@ concurrency:
   # Pull-request self-tests remain isolated by their untrusted head branch.
   group: dependency-governance-${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || 'reconcile' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   GOVERNANCE_CONFIG: .github/dependency-governance.json
@@ -74,6 +76,7 @@ jobs:
           .github/scripts/dependency_recovery_selfcheck.py
           .github/scripts/dependency_repair.py
           .github/scripts/dependency_repair_selfcheck.py
+          .github/scripts/validate_scanner_updates.py
       - name: Validate governance and recovery configuration
         run: |
           python .github/scripts/dependency_governance.py --validate-config
@@ -83,6 +86,7 @@ jobs:
           python .github/scripts/dependency_governance_selfcheck.py
           python .github/scripts/dependency_recovery_selfcheck.py
           python .github/scripts/dependency_repair_selfcheck.py
+          python .github/scripts/validate_scanner_updates.py
 
   govern:
     name: govern-dependabot

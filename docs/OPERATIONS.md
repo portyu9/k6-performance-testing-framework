@@ -195,9 +195,11 @@ No workflow automatically runs sustained load/stress/soak traffic.
 
 ## Dependency maintenance
 
-Dependabot maintains **Docker** and **GitHub Actions**.
+Dependabot maintains **Docker**, **Go security overrides**, and **GitHub Actions**.
 
-- weekly Monday 09:00 America/New_York;
+- Docker and Go overrides retain their configured daily schedules;
+- GitHub Actions discovery runs every calendar day at 09:00 America/New_York;
+- ordinary Actions retain three-day stabilization; only `github/codeql-action/*` bypasses that cooldown;
 - grouped routine minor/patch updates;
 - major runtime changes remain standalone;
 - Docker updates surface the upstream release marker but reviewed runtime PRs must synchronize exact source identity;
@@ -244,3 +246,11 @@ Dependabot does not replace source/image provenance, digest pinning, security ov
 - [`TEST_STRATEGY.md`](TEST_STRATEGY.md) — gate model, profile semantics, interpretation, and exit criteria.
 
 A strong performance framework makes the experiment answerable: what target was authorized/classified, what demand was requested/achieved, what HTTP/business signals reported, what threshold mattered, whether the runtime was controlled, and whether the generator became the bottleneck.
+
+## Scanner currency and queued governance
+
+The JavaScript/Python/Actions and Go CodeQL lanes share one reviewed immutable Action revision and its patched default CLI. The protected scanner-policy guard executes in required supply-chain preparation and read-only governance tests. It rejects hidden or duplicate policy mappings, disabled or redirected discovery, broad cooldown exemptions, weekday-only schedules, mutable or mismatched scanner pins, and versions below the reviewed security floor. Future immutable updates still require full qualification.
+
+The existing trusted-main governance mutex retains its identity and noncanceling execution. Native `queue: max` preserves up to 100 pending runs without increasing merge authority. Exact-current-main and canonical workflow provenance, signed native dependency semantics, owner approval, deterministic repair and post-merge proof remain mandatory.
+
+This policy does not change k6 release/source identity, Docker digests, compiler/toolchain restrictions, Go security overrides, vendor-only compilation, workload thresholds, target authorization, or evidence validation. Native Dependency Review access remains a separate administrative coverage requirement; independent green scans do not restore an unavailable comparison service.
